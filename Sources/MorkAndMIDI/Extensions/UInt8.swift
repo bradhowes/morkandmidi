@@ -1,6 +1,6 @@
 // Copyright © 2023-2026 Brad Howes. All rights reserved.
 
-public extension UInt8 {
+extension UInt8 {
 
   /// Treat the upper 4 bits as an unsigned 8-bit integer value
   var highNibble: UInt8 { self >> 4}

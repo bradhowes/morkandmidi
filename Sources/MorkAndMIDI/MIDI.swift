@@ -1,13 +1,13 @@
 // Copyright © 2023-2026 Brad Howes. All rights reserved.
 
 import CoreMIDI
-import OSLog
+import Foundation
 
 /**
  Connects to any and all MIDI sources, processing all messages it sees. There really is no API right now. Just create
  an instance and set the `receiver` (aka delegate) to receive the incoming MIDI traffic.
  */
-public final class MIDI: NSObject {
+public final class MIDI: NSObject, @unchecked Sendable {
   /// The MIDI protocol we are expecting.
   public let midiProto: MIDIProto
   /// Collection of endpoint unique IDs and the last channel ID found in a MIDI message from that endpoint

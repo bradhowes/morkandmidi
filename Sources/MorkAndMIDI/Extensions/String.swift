@@ -2,7 +2,7 @@
 
 import Foundation
 
-internal extension String {
+extension String {
 
   /// - returns: new value with only alpha-numeric characters remaining
   var onlyAlphaNumerics: String {
