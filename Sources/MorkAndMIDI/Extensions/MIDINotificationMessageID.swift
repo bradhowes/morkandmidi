@@ -2,10 +2,10 @@
 
 import CoreMIDI
 
-public extension MIDINotificationMessageID {
+extension MIDINotificationMessageID {
 
   /// String representations of MIDINotificationMessageID enum values
-  var tag: String {
+  public var tag: String {
     switch self {
     case .msgSetupChanged: return "msgSetupChanged"
     case .msgObjectAdded: return "msgObjectAdded"

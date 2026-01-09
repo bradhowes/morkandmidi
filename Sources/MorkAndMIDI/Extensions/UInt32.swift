@@ -1,6 +1,6 @@
 // Copyright © 2023-2026 Brad Howes. All rights reserved.
 
-public extension UInt32 {
+extension UInt32 {
   /// Access the first (most-significant) byte of the integer
   var byte0: UInt8 { UInt8((self >> 24) & 0xFF)}
   /// Access second byte of the integer

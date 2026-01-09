@@ -1,4 +1,4 @@
-// swift-tools-version:5.7
+// swift-tools-version: 6.2
 // The swift-tools-version declares the minimum version of Swift required to build this package.
 
 import PackageDescription
@@ -11,7 +11,16 @@ let package = Package(
   ],
   dependencies: [],
   targets: [
-    .target(name: "MorkAndMIDI", dependencies: []),
+    .target(
+      name: "MorkAndMIDI",
+      dependencies: [],
+      swiftSettings: [
+        .defaultIsolation(nil),
+        .enableExperimentalFeature("NonisolatedNonsendingByDefault"),
+        .enableExperimentalFeature("StrictConcurrency"),
+        .swiftLanguageMode(.v6)
+      ]
+    ),
     .testTarget(name: "MorkAndMIDITests", dependencies: ["MorkAndMIDI"]),
   ]
 )

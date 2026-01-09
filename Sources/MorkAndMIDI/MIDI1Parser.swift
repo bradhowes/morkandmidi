@@ -1,7 +1,6 @@
 // Copyright © 2021-2026 Brad Howes. All rights reserved.
 
 import CoreMIDI
-import OSLog
 
 /// Legacy parser for MIDI 1.0 messages.
 class MIDI1Parser {

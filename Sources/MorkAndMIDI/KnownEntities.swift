@@ -5,7 +5,7 @@ import CoreMIDI
 /**
  Swift collection that dynamically produces known MIDIEndpointRef values depending on the given provider.
  */
-internal struct KnownEntityCollection<Provider: KnownEntityProvider>: Collection {
+struct KnownEntityCollection<Provider: KnownEntityProvider>: Collection {
   typealias Index = Int
   typealias Element = MIDIEndpointRef
 
@@ -25,8 +25,8 @@ extension Collection where Element == MIDIEndpointRef {
   var uniqueIds: [MIDIUniqueID] { map { $0.uniqueId } }
 }
 
-internal typealias KnownSources = KnownEntityCollection<KnownSourcesProvider>
-internal typealias KnownDestinations = KnownEntityCollection<KnownDestinationsProvider>
+typealias KnownSources = KnownEntityCollection<KnownSourcesProvider>
+typealias KnownDestinations = KnownEntityCollection<KnownDestinationsProvider>
 
 protocol KnownEntityProvider {
   static var count: Int { get }

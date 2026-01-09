@@ -1,8 +1,7 @@
 // Copyright © 2023-2026 Brad Howes. All rights reserved.
 
 import CoreMIDI
-import MorkAndMIDI
-
+@testable import MorkAndMIDI
 
 let foo: Int32 = -1
 let bar: UInt32 = UInt32(bitPattern: foo)
@@ -28,7 +27,6 @@ class Monitor: MorkAndMIDI.MonitorWithDefaults {
   }
 
   func didConnect(to endpoint: MIDIEndpointRef) {
-    print("didConnectTo: \(endpoint.uniqueId)")
     DispatchQueue.global(qos: .userInitiated).async {
       sendNotes()
       sendNotes()

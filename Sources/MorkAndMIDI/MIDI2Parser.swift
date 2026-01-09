@@ -1,7 +1,6 @@
 // Copyright © 2023-2026 Brad Howes. All rights reserved.
 
 import CoreMIDI
-import OSLog
 
 /**
  Parser of Universal MIDI Packet (v2 of MIDI spec)

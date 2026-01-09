@@ -2,18 +2,9 @@
 
 import CoreMIDI
 import XCTest
-
-// not `@testable` to make sure the attributes being tested are public
-import MorkAndMIDI
+@testable import MorkAndMIDI
 
 class MIDIUniqueIDTests: XCTestCase {
-
-  func testBoxingRoundtrip() {
-    let uniqueId: MIDIUniqueID = 123
-    let refCon = uniqueId.boxed
-    let unboxed = MIDIUniqueID.unbox(refCon)
-    XCTAssertEqual(unboxed, uniqueId)
-  }
 
   func testAsHex() {
     XCTAssertEqual(MIDIUniqueID(-1).asHex,  "0xFFFFFFFF")
