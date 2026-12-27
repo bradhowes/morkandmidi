@@ -33,10 +33,9 @@ midi.start()
 ```
 
 Ideally, this `uniqueId` value will actually be unique to your MIDI network. However, there is no way to
-guarantee that so instead one should install a `Monitor` to observe the unique ID value that is passed to
-`Monitor.initialized` routine once initialization is complete. When there are no conflicts, this value
-will be the same as the one given in the `MIDI` constructor. If there was a conflict, you should be
-given a value provided by the system.
+guarantee that so instead one should check `MIDI.ourUniqueId` once a `Monitor` receives `didInitialize`.
+When there are no conflicts, this value will be the same as the one given in the `MIDI` constructor. If there was a
+conflict, it will be a value provided by the system.
 
 # CoreMIDI Protocol Version
 
@@ -54,14 +53,48 @@ The _legacy_ mode is probably the safest for now as it has had the most testing 
 The `Receiver` protocol defines functions that will be called for MIDI commands that arrive over USB or the network.
 Since they are all optional, you only need to implement the commands you want.
 
+Use `MIDI.channelFilter` and `MIDI.groupFilter` to limit the messages delivered to the receiver (-1, the default,
+accepts everything).
+
 Note that at the moment, SysExc (0xF0) commands are not supported and are silently ignored. I have no need for them,
 but supporting them should not be too difficult a task -- you just need to buffer MIDI packets until it is complete.
 
 # Connectivity
 
 The `MIDI` class listens for changes to the MIDI nework and creates / destroys connections to external devices when necessary.
-The `Monitor` protocol has methods you can implement to be notified when connections and/or devices change. There is also a
-way to track the MIDI channel being used by an external device.
+The `Monitor` protocol has methods you can implement to be notified when connections and/or devices change, including when
+the MIDI channel or group being used by an external device changes. To control which devices are connected to, set
+`MIDI.connectionFilter`:
+
+```swift
+midi.connectionFilter = { uniqueId in allowedDevices.contains(uniqueId) }
+```
+
+For SwiftUI, `MIDI.status` is an `@Observable` object with the current `activeConnections`, `channels`, and `groups`:
+
+```swift
+struct ConnectionsView: View {
+  let midi: MIDI
+  var body: some View {
+    Text("\(midi.status.activeConnections.count) connected")
+  }
+}
+```
+
+# Concurrency
+
+The package builds in Swift 6 language mode with complete strict concurrency checking, and requires iOS 17 / macOS 14.
+
+* `MIDI` is `Sendable` and may be used from any thread. Only `start()` must be called on the main actor.
+* `Receiver` methods are called directly on CoreMIDI's high-priority receive thread, so MIDI messages arrive with as
+  little latency as possible. The protocol therefore requires `Sendable`: protect any mutable state (for example with
+  `OSAllocatedUnfairLock`), keep the work short, and never block. If a receiver wraps an audio API that is safe to call
+  from any thread but is not marked `Sendable`, `@unchecked Sendable` is the appropriate escape hatch.
+* `Monitor` is a `@MainActor` protocol. Events are delivered asynchronously on the main actor in the order they occurred,
+  so a monitor can update UI state directly with no locking.
+* `MIDI.status` is updated on the main actor; `MIDI.channels`, `MIDI.groups`, and `MIDI.activeConnections` are
+  thread-safe snapshots that can be read from anywhere.
+* `MIDI.connectionFilter` is called on an internal queue and must be `@Sendable`.
 
 
 [License Badge]: https://img.shields.io/github/license/bradhowes/AStar.svg?color=yellow "MIT License"

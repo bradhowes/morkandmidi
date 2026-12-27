@@ -6,14 +6,14 @@ import XCTest
 
 class ReceivingTests: MIDITestCase {
 
-  override func setUp() {
-    super.setUp()
+  override func setUpMIDITest() {
+    super.setUpMIDITest()
     receiver = .init()
     midi.receiver = receiver
   }
 
-  override func tearDown() {
-    super.tearDown()
+  override func tearDownMIDITest() {
+    super.tearDownMIDITest()
   }
 
   func sendMIDIPackets(source: MIDIEndpointRef) {

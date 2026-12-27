@@ -7,15 +7,12 @@ import CoreMIDI
  default implementation that does nothing.
 
  This protocol handles both MIDI v1 and v2 messages but not any SysEx ones.
+
+ Methods are invoked directly on CoreMIDI's high-priority receive thread for the lowest possible latency, which is why
+ conforming types must be `Sendable`. Implementations should return quickly and must not block. Use
+ `MIDI.channelFilter` and `MIDI.groupFilter` to limit the messages that are delivered.
  */
-public protocol Receiver: AnyObject {
-
-  /// The channel the controller listens on. If -1, then it wants msgs from ALL channels
-  var channel: Int { get }
-
-  /// For MIDI v2 group that can be used to filter incoming messages. If -1, then the group value in the MIDI v2
-  /// message is ignored (the message will not be filtered by group ID)
-  var group: Int { get }
+public protocol Receiver: AnyObject, Sendable {
 
   /**
    Stop playing a note. (MIDI v1)
@@ -180,12 +177,9 @@ public protocol Receiver: AnyObject {
 
 // MARK: - Default implementations of Receiver protocol
 
-protocol ReceiverWithDefaults: Receiver {}
+public protocol ReceiverWithDefaults: Receiver {}
 
-extension ReceiverWithDefaults {
-
-  var channel: Int { return -1 }
-  var group: Int { return -1 }
+public extension ReceiverWithDefaults {
 
   func noteOff(source: MIDIUniqueID, note: UInt8, velocity: UInt8, channel: UInt8) {}
   func noteOff2(source: MIDIUniqueID, note: UInt8, velocity: UInt16, channel: UInt8, attributeType: UInt8, attributeData: UInt16) {}
@@ -229,4 +223,4 @@ extension ReceiverWithDefaults {
 }
 
 // Sentinel to flag if there is a spelling mistake between the protocol and the default implementations.
-private class _ReceiverCheck: ReceiverWithDefaults {}
+private final class _ReceiverCheck: ReceiverWithDefaults {}

@@ -6,11 +6,11 @@ import XCTest
 
 class MIDIEndpointRefTests: XCTestCase {
 
-  func testBoxingRoundtrip() {
-    let endpoint: MIDIEndpointRef = 123
-    let refCon = endpoint.boxed
-    let unboxed = MIDIEndpointRef.unbox(refCon)
-    XCTAssertEqual(unboxed, endpoint)
+  func testRefConRoundtrip() throws {
+    for endpoint: MIDIEndpointRef in [1, 123, .max] {
+      let refCon = try XCTUnwrap(endpoint.refCon)
+      XCTAssertEqual(MIDIEndpointRef(refCon: refCon), endpoint)
+    }
   }
 
   func testAsHex() {

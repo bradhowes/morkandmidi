@@ -10,8 +10,8 @@ class MIDI2ParserTests: MIDITestCase {
   var packetBuilder: MIDIEventPacket.Builder!
   let sourceUniqueId: MIDIUniqueID = 10101
 
-  override func setUp() {
-    super.setUp()
+  override func setUpMIDITest() {
+    super.setUpMIDITest()
     receiver = .init()
     midi.receiver = receiver
     parser = .init(midi: midi)
@@ -19,10 +19,10 @@ class MIDI2ParserTests: MIDITestCase {
     packetBuilder.timeStamp = 0
   }
 
-  override func tearDown() {
+  override func tearDownMIDITest() {
     midi.receiver = nil
     receiver = nil
-    super.tearDown()
+    super.tearDownMIDITest()
   }
 
   func testUniversalMessageType() {
@@ -128,7 +128,7 @@ class MIDI2ParserTests: MIDITestCase {
   }
 
   func testParserIgnoresMessageIfGroupMismatch() {
-    receiver.group = 1
+    midi.groupFilter = 1
     packetBuilder.append(UInt32(0x21_81_01_02))
     packetBuilder.append(UInt32(0x11_92_01_02))
     packetBuilder.withUnsafePointer { pointer in
@@ -139,7 +139,7 @@ class MIDI2ParserTests: MIDITestCase {
   }
 
   func testParserIgnoresMessageIfChannelMismatch() {
-    receiver.channel = 1
+    midi.channelFilter = 1
     packetBuilder.append(UInt32(0x21_81_01_02))
     packetBuilder.append(UInt32(0x21_92_01_02))
     packetBuilder.withUnsafePointer { pointer in
@@ -251,7 +251,7 @@ class MIDI2ParserTests: MIDITestCase {
     XCTAssertTrue(receiver.received.isEmpty)
   }
 
-  class DummyReceiver: MorkAndMIDI.ReceiverWithDefaults {}
+  final class DummyReceiver: MorkAndMIDI.ReceiverWithDefaults {}
 
   func testReceiverProtocolDefaultStubs() {
     let dummy = DummyReceiver()
