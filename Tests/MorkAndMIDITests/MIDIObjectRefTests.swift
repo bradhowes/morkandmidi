@@ -46,7 +46,8 @@ class MIDIObjectRefTests: XCTestCase {
     XCTAssertEqual(client.manufacturer, "ApplePie")
   }
 
-  func testDisplayName() {
+  func testDisplayName() throws {
+    try requireVirtualSources()
     let sourceName = "Source1"
     var source = MIDIEndpointRef()
     let err = MIDISourceCreateWithProtocol(client, sourceName as CFString, ._2_0, &source)
@@ -54,7 +55,8 @@ class MIDIObjectRefTests: XCTestCase {
     XCTAssertEqual(source.displayName, "Source1")
   }
 
-  func testUniqueId() {
+  func testUniqueId() throws {
+    try requireVirtualSources()
     let source1Name = "Source1"
     var source1 = MIDIEndpointRef()
     var err = MIDISourceCreateWithProtocol(client, source1Name as CFString, ._2_0, &source1)

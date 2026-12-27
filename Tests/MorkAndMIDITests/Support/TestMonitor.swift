@@ -82,7 +82,28 @@ internal extension TestMonitor {
   }
 }
 
+/// True if this process may create virtual MIDI sources. On iOS, CoreMIDI only allows that for apps that declare the
+/// `audio` background mode; a Swift package test bundle has no Info.plist to declare it, so creation fails with
+/// `kMIDINotPermitted`. Evaluated once by probing with a temporary client and source.
+let virtualSourcesAllowed: Bool = {
+  var client = MIDIClientRef()
+  guard MIDIClientCreateWithBlock("VirtualSourceProbe" as CFString, &client, nil) == noErr else { return false }
+  defer { MIDIClientDispose(client) }
+  var source = MIDIEndpointRef()
+  let err = MIDISourceCreateWithProtocol(client, "VirtualSourceProbe" as CFString, ._2_0, &source)
+  if err == noErr { MIDIEndpointDispose(source) }
+  return err != kMIDINotPermitted
+}()
+
 extension XCTestCase {
+
+  /// Skip the current test if virtual MIDI sources cannot be created (e.g. when running in the iOS simulator).
+  func requireVirtualSources() throws {
+    try XCTSkipUnless(virtualSourcesAllowed, """
+      Creating virtual MIDI sources is not permitted (kMIDINotPermitted). On iOS this requires the 'audio' \
+      background mode, which a Swift package test bundle cannot declare.
+      """)
+  }
 
   public func delay(sec timeout: Double) {
     let delayExpectation = XCTestExpectation()

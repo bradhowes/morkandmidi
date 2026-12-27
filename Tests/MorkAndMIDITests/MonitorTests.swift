@@ -42,7 +42,8 @@ class MonitorTests: MIDITestCase {
     }
   }
 
-  func testWillUpdateConnections() {
+  func testWillUpdateConnections() throws {
+    try requireVirtualSources()
     createSource1()
     checkUntil(elapsed: 10) { midi.activeConnections.contains(source1.uniqueId) }
     doAndWaitFor(expected: .willUpdateConnections) {
@@ -52,7 +53,8 @@ class MonitorTests: MIDITestCase {
     checkUntil(elapsed: 10) { !midi.activeConnections.contains(source1.uniqueId) }
   }
 
-  func testConnectionFilter() {
+  func testConnectionFilter() throws {
+    try requireVirtualSources()
     createSource1()
     createSource2()
 
@@ -84,7 +86,8 @@ class MonitorTests: MIDITestCase {
     XCTAssertEqual(monitor.didSeeValues.map(\.channel), [2, 3])
   }
 
-  func testStatusMirrorsState() {
+  func testStatusMirrorsState() throws {
+    try requireVirtualSources()
     createSource1()
     let source = source1.uniqueId
     checkUntil(elapsed: 5.0) { midi.status.activeConnections.contains(source) }
@@ -137,7 +140,8 @@ class MonitorTests: MIDITestCase {
 //    }
   }
 
-  func testDidUpdateConnections() {
+  func testDidUpdateConnections() throws {
+    try requireVirtualSources()
     createSource1()
     doAndWaitFor(expected: .didUpdateConnections) {
       MIDIEndpointDispose(source1)
@@ -145,7 +149,8 @@ class MonitorTests: MIDITestCase {
     }
   }
 
-  func testEmptyClientName() {
+  func testEmptyClientName() throws {
+    try requireVirtualSources()
     midi = .init(clientName: "", uniqueId: 123, midiProto: .legacy)
     midi.start()
     createSource1()

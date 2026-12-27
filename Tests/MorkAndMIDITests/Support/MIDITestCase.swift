@@ -21,8 +21,16 @@ class MIDITestCase: XCTestCase {
   var receiver: TestReceiver!
   var monitor: TestMonitor!
 
-  nonisolated override func setUp() {
-    super.setUp()
+  /// Subclasses whose tests all need virtual MIDI sources return `true` so that every test is skipped where they
+  /// cannot be created (see `requireVirtualSources()`).
+  nonisolated class var requiresVirtualSources: Bool { false }
+
+  nonisolated override func setUpWithError() throws {
+    try super.setUpWithError()
+    // Probe for virtual source support before any `MIDI` instance exists so the probe's temporary source does not
+    // trigger connection updates within a test.
+    _ = virtualSourcesAllowed
+    if Self.requiresVirtualSources { try requireVirtualSources() }
     // XCTest invokes `setUp` on the main thread, so `self` never actually leaves the main actor.
     nonisolated(unsafe) let this = self
     MainActor.assumeIsolated { this.setUpMIDITest() }
