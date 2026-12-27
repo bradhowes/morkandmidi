@@ -8,7 +8,7 @@
  */
 struct SysExBuffer: Sendable {
   /// Maximum number of SysEx payload bytes that will be collected. Payloads that are larger are dropped.
-  static let maxSize = 4096
+  static let maxSize = 4096 * 4 // 16K
 
   /// True while collecting a SysEx payload that has not yet been terminated
   private(set) var active = false

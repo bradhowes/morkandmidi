@@ -70,8 +70,8 @@ SysEx payloads are collected -- even when they span multiple packets -- and deli
   markers.
 * `Receiver.systemExclusive8` receives 8-bit SysEx8 (UMP Data 128-bit) payloads along with their stream ID.
 
-Payloads are limited to 4096 bytes; larger payloads are dropped, as are payloads that are not terminated properly. Up
-to 8 SysEx8 payloads may be in progress at the same time per connection. UMP Mixed Data Set messages are not
+Payloads are limited to 16K bytes; larger payloads are dropped, as are payloads that are not terminated properly. Up
+to 8 SysEx8 payloads may be in progress at the same time per connection. Currently, UMP Mixed Data Set messages are not
 supported and are ignored.
 
 # Connectivity
