@@ -4,7 +4,13 @@ import os
 import CoreMIDI
 import XCTest
 
-
+/**
+ Base class for tests that use a `MIDI` instance. It is main-actor isolated because `MIDI.start()` and the `Monitor`
+ protocol are. XCTest declares `setUp` and `tearDown` as nonisolated but always runs them on the main thread, so they
+ hop onto the main actor with `MainActor.assumeIsolated` and call `setUpMIDITest` / `tearDownMIDITest`, which
+ subclasses override instead.
+ */
+@MainActor
 class MIDITestCase: XCTestCase {
 
   let uniqueId: MIDIUniqueID = 987_654
@@ -15,11 +21,21 @@ class MIDITestCase: XCTestCase {
   var receiver: TestReceiver!
   var monitor: TestMonitor!
 
-  typealias BlockNoReturn = () -> Void
-  typealias BlockWithMonitorNoReturn = (TestMonitor) -> Void
-
-  override func setUp() {
+  nonisolated override func setUp() {
     super.setUp()
+    // XCTest invokes `setUp` on the main thread, so `self` never actually leaves the main actor.
+    nonisolated(unsafe) let this = self
+    MainActor.assumeIsolated { this.setUpMIDITest() }
+  }
+
+  nonisolated override func tearDown() {
+    // XCTest invokes `tearDown` on the main thread, so `self` never actually leaves the main actor.
+    nonisolated(unsafe) let this = self
+    MainActor.assumeIsolated { this.tearDownMIDITest() }
+    super.tearDown()
+  }
+
+  func setUpMIDITest() {
     client = .init()
     source1 = .init()
     source2 = .init()
@@ -31,7 +47,7 @@ class MIDITestCase: XCTestCase {
     }
   }
 
-  override func tearDown() {
+  func tearDownMIDITest() {
     if client != .init() { MIDIClientDispose(client) }
     if midi != nil {
       midi.stop()

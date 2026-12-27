@@ -12,8 +12,8 @@ import XCTest
 
 class KnownSourcesTests: MIDITestCase {
 
-  override func setUp() {
-    super.setUp()
+  override func setUpMIDITest() {
+    super.setUpMIDITest()
     createSource1()
     createSource2()
   }

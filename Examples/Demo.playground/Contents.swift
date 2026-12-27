@@ -19,30 +19,25 @@ func unboxRefCon(_ refCon: UnsafeRawPointer?) -> MIDIUniqueID {
 
 let midi = MorkAndMIDI.MIDI(clientName: "Testing", uniqueId: 12345)
 
-class Monitor: MorkAndMIDI.MonitorWithDefaults {
-  func didInitialize(uniqueId: MIDIUniqueID) { print("monitor initialized -", uniqueId) }
+// Monitor methods are delivered on the main actor.
+final class Monitor: MorkAndMIDI.MonitorWithDefaults {
+  func didInitialize() { print("monitor initialized -", midi.ourUniqueId) }
 
   func willUpdateConnections() {
     print("willUpdateConnections")
   }
 
-  func didConnect(to endpoint: MIDIEndpointRef) {
-    DispatchQueue.global(qos: .userInitiated).async {
-      sendNotes()
-      sendNotes()
-    }
+  func didConnect(to uniqueId: MIDIUniqueID) {
+    sendNotes()
+    sendNotes()
   }
 
-  func didSee(uniqueId: MIDIUniqueID, channel: Int) {
-    print("didSee \(uniqueId) channel: \(channel)")
+  func didSee(uniqueId: MIDIUniqueID, group: Int, channel: Int) {
+    print("didSee \(uniqueId) group: \(group) channel: \(channel)")
   }
 
-  func didUpdateConnections(added: [MIDIEndpointRef], removed: [MIDIEndpointRef]) {
-    print("didUpdateConnctions \(added.map(\.uniqueId)) \(removed.map(\.uniqueId))")
-  }
-
-  func traffic(endpoint: MIDIEndpointRef) {
-    print("traffic")
+  func didUpdateConnections(connected: [MIDIEndpointRef], disappeared: [MIDIUniqueID]) {
+    print("didUpdateConnctions \(connected.map(\.uniqueId)) \(disappeared)")
   }
 }
 

@@ -4,11 +4,10 @@ import os
 import CoreMIDI
 import XCTest
 
-internal class TestMonitor: Monitor {
+/// Test monitor. Conforming to `Monitor` makes it `@MainActor`, so its state needs no locking.
+internal final class TestMonitor: Monitor {
 
-  private let log: OSLog = .init(subsystem: "Testing", category: "Monitor")
-
-  typealias Fulfiller = () -> Void
+  typealias Fulfiller = @Sendable () -> Void
 
   enum ExpectationKind: CustomStringConvertible, Equatable, Hashable {
     case didInitialize
@@ -17,7 +16,6 @@ internal class TestMonitor: Monitor {
     case willDeleteInputPort
     case didStart
     case didStop
-    case shouldConnectTo
     case didConnectTo
     case willUpdateConnections
     case didUpdateConnections
@@ -31,7 +29,6 @@ internal class TestMonitor: Monitor {
       case .willDeleteInputPort: return "willDeleteInputPort"
       case .didStart: return "didStart"
       case .didStop: return "didStop"
-      case .shouldConnectTo: return "shouldConnectTo"
       case .didConnectTo: return "didConnectTo"
       case .willUpdateConnections: return "willUpdateConnections"
       case .didUpdateConnections: return "didUpdateConnections"
@@ -40,14 +37,11 @@ internal class TestMonitor: Monitor {
     }
   }
 
-  var connectionChannels = [MIDIUniqueID: (group: Int, channel: Int)]()
-  var shouldConnectTo = [MIDIUniqueID]()
-
   let expected: ExpectationKind?
   let fulfiller: Fulfiller?
 
-  var didConnectToValues = [MIDIUniqueID]()
-  var didSeeValues = [(uniqueId: MIDIUniqueID, group: Int, channel: Int)]()
+  private(set) var didConnectToValues = [MIDIUniqueID]()
+  private(set) var didSeeValues = [(uniqueId: MIDIUniqueID, group: Int, channel: Int)]()
 
   init() {
     self.expected = nil
@@ -73,17 +67,12 @@ internal extension TestMonitor {
   func didStop() { fulfill(.didStop) }
   func willUpdateConnections() { fulfill(.willUpdateConnections) }
 
-  func shouldConnect(to uniqueId: MIDIUniqueID) -> Bool {
-    fulfill(.shouldConnectTo)
-    return shouldConnectTo.isEmpty || shouldConnectTo.contains(uniqueId)
-  }
-
   func didConnect(to uniqueId: MIDIUniqueID) {
     didConnectToValues.append(uniqueId)
     fulfill(.didConnectTo)
   }
 
-  func didUpdateConnections(connected: any Sequence<MIDIEndpointRef>, disappeared: any Sequence<MIDIUniqueID>) {
+  func didUpdateConnections(connected: [MIDIEndpointRef], disappeared: [MIDIUniqueID]) {
     fulfill(.didUpdateConnections)
   }
 
@@ -114,4 +103,3 @@ extension XCTestCase {
     XCTAssertTrue(timer.elapsed < elapsed)
   }
 }
-

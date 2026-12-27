@@ -2,75 +2,147 @@
 
 import CoreMIDI
 import Foundation
+import os
 
 /**
- Connects to any and all MIDI sources, processing all messages it sees. There really is no API right now. Just create
- an instance and set the `receiver` (aka delegate) to receive the incoming MIDI traffic.
+ Connects to any and all MIDI sources, processing all messages it sees. Create an instance, set the `receiver` to
+ receive the incoming MIDI traffic, and optionally set a `monitor` to learn about connectivity changes.
+
+ Threading model:
+
+ - `MIDI` is `Sendable` and may be used from any thread. Only `start()` is restricted to the main actor.
+ - `Receiver` methods are invoked directly on CoreMIDI's high-priority receive thread. There is no thread hop, so
+   latency is as low as possible, but implementations must be thread-safe and should return quickly.
+ - `Monitor` methods are always delivered asynchronously on the main actor, in the order the events occurred.
+ - `status` is an `@Observable` main-actor mirror of the connection state that is suitable for driving UI.
  */
-public final class MIDI: NSObject, @unchecked Sendable {
+public final class MIDI: Sendable {
   /// The MIDI protocol we are expecting.
   public let midiProto: MIDIProto
-  /// Collection of endpoint unique IDs and the last channel ID found in a MIDI message from that endpoint
-  @objc dynamic
-  public private(set) var channels = [MIDIUniqueID: Int]()
-  /// MIDI v2 groups that have been seen
-  @objc dynamic
-  public private(set) var groups = [MIDIUniqueID: Int]()
-  /// Collection of connection IDs that are connected to our input port.
-  @objc dynamic
-  public private(set) var activeConnections = Set<MIDIUniqueID>()
+  /// The name of the MIDI client
+  public let clientName: String
+  /// Observable view of the connection state for use on the main actor (e.g. SwiftUI). It is updated asynchronously
+  /// shortly after the state changes.
+  public let status: MIDIStatus
+
+  /// Snapshot of the last channel found in a MIDI message from each endpoint
+  public var channels: [MIDIUniqueID: Int] { state.withLock { $0.channels } }
+  /// Snapshot of the last MIDI v2 group found in a MIDI message from each endpoint
+  public var groups: [MIDIUniqueID: Int] { state.withLock { $0.groups } }
+  /// Snapshot of the unique IDs of the endpoints that are connected to our input port.
+  public var activeConnections: Set<MIDIUniqueID> { state.withLock { $0.activeConnections } }
+
   /// Returns `true` when the MIDI service is running and accepting messages
   public var isRunning: Bool { inputPort != MIDIPortRef() }
   /// The model identifier assigned to the input port
   public var model: String {
-    get { self.inputPort.model }
-    set { self.inputPort.model = newValue }
+    get { inputPort.model }
+    set {
+      var port = inputPort
+      port.model = newValue
+    }
   }
   /// The manufacturer identifier assigned to the input port
   public var manufacturer: String {
-    get { self.inputPort.manufacturer }
-    set { self.inputPort.manufacturer = newValue }
+    get { inputPort.manufacturer }
+    set {
+      var port = inputPort
+      port.manufacturer = newValue
+    }
   }
   /// Configure if network connections are allowed
-  public var enableNetworkConnections: Bool = true {
-    didSet {
+  public var enableNetworkConnections: Bool {
+    get { state.withLock { $0.enableNetworkConnections } }
+    set {
+      state.withLock { $0.enableNetworkConnections = newValue }
       configureNetworkConnections()
     }
   }
 
-  public private(set) var client: MIDIClientRef = .init()
-  public private(set) var inputPort: MIDIPortRef = .init()
-  public private(set) var ourUniqueId: MIDIUniqueID
+  public var client: MIDIClientRef { state.withLock { $0.client } }
+  public var inputPort: MIDIPortRef { state.withLock { $0.inputPort } }
+  public var ourUniqueId: MIDIUniqueID { state.withLock { $0.ourUniqueId } }
 
-  public let clientName: String
-  private lazy var inputPortName = clientName + " In"
+  /// The channel that channel messages must be on to be sent to the `receiver`. A value of -1 (the default) accepts
+  /// messages from all channels.
+  public var channelFilter: Int {
+    get { state.withLock { $0.channelFilter } }
+    set { state.withLock { $0.channelFilter = newValue } }
+  }
 
-  enum Parser {
+  /// The MIDI v2 group that messages must be in to be sent to the `receiver`. A value of -1 (the default) accepts
+  /// messages from all groups.
+  public var groupFilter: Int {
+    get { state.withLock { $0.groupFilter } }
+    set { state.withLock { $0.groupFilter = newValue } }
+  }
+
+  /// Optional predicate that decides if a connection should be made to a source endpoint with the given unique ID.
+  /// It is called on an internal queue (not the main actor) and must return quickly. When `nil` (the default), all
+  /// sources are connected to.
+  public var connectionFilter: (@Sendable (MIDIUniqueID) -> Bool)? {
+    get { state.withLock { $0.connectionFilter } }
+    set { state.withLock { $0.connectionFilter = newValue } }
+  }
+
+  /// Delegate which will receive incoming MIDI messages on CoreMIDI's receive thread. Held weakly.
+  public var receiver: (any Receiver)? {
+    get { state.withLock { $0.receiver } }
+    set { state.withLock { $0.receiver = newValue } }
+  }
+
+  /// Delegate which will receive notifications about MIDI connectivity on the main actor. Held weakly.
+  public var monitor: (any Monitor)? {
+    get { state.withLock { $0.monitor } }
+    set { state.withLock { $0.monitor = newValue } }
+  }
+
+  enum Parser: Sendable {
     case v1(MIDI1Parser)
     case v2(MIDI2Parser)
   }
 
-  struct ConnectionState {
+  struct ConnectionState: Sendable {
     let parser: Parser
-    let refCon: UnsafeMutablePointer<MIDIEndpointRef>
     let quarantineCutoff: ContinuousClock.Instant
 
     var quarantined: Bool { .now < quarantineCutoff }
 
-    init(parser: Parser, refCon: UnsafeMutablePointer<MIDIEndpointRef>, quarantineDuration: Duration = .zero) {
+    init(parser: Parser, quarantineDuration: Duration = .zero) {
       self.parser = parser
-      self.refCon = refCon
       self.quarantineCutoff = .now + quarantineDuration
     }
   }
 
-  private var connectionState: [MIDIEndpointRef:ConnectionState] = [:]
-  private let quarantineDuration: Duration
+  /// Snapshot of what a parser needs to filter and dispatch messages. Taken once per packet.
+  struct ReceiveContext: Sendable {
+    let receiver: (any Receiver)?
+    let channelFilter: Int
+    let groupFilter: Int
+  }
+
+  /// All mutable state of a MIDI instance. Only accessed while holding the `state` lock.
+  struct State: Sendable {
+    var channels = [MIDIUniqueID: Int]()
+    var groups = [MIDIUniqueID: Int]()
+    var activeConnections = Set<MIDIUniqueID>()
+    var connectionState = [MIDIEndpointRef: ConnectionState]()
+    var client: MIDIClientRef = .init()
+    var inputPort: MIDIPortRef = .init()
+    var ourUniqueId: MIDIUniqueID
+    var enableNetworkConnections = true
+    var channelFilter = -1
+    var groupFilter = -1
+    var connectionFilter: (@Sendable (MIDIUniqueID) -> Bool)?
+    var statusUpdatePending = false
+    weak var receiver: (any Receiver)?
+    weak var monitor: (any Monitor)?
+  }
 
   /**
    Current state of a MIDI connection to the inputPort
    */
-  public struct SourceConnectionState: Equatable {
+  public struct SourceConnectionState: Equatable, Sendable {
     /// Unique ID for the device endpoint to connect to
     public let uniqueId: MIDIUniqueID
     /// The display name for the endpoint
@@ -93,7 +165,9 @@ public final class MIDI: NSObject, @unchecked Sendable {
 
   /// Obtain current state of MIDI connections
   public var sourceConnections: [SourceConnectionState] {
-    KnownSources.all.map { endpoint in
+    let snapshot = state.withLock { ($0.activeConnections, $0.groups, $0.channels, $0.connectionState) }
+    let (activeConnections, groups, channels, connectionState) = snapshot
+    return KnownSources.all.map { endpoint in
       let uniqueId = endpoint.uniqueId
       let displayName = endpoint.displayName
       let connected = activeConnections.contains(uniqueId)
@@ -106,8 +180,7 @@ SourceConnectionState: endpoint: \(endpoint.asHex) \
 uniqueId: \(uniqueId.asHex) \
 name: \(displayName) \
 connected: \(connected) \
-parser: \(state.parser) \
-refCon: \(state.refCon)
+parser: \(state.parser)
 """
         )
       } else {
@@ -124,43 +197,91 @@ connected: \(connected)
     }
   }
 
-  /// Delegate which will receive incoming MIDI messages
-  public weak var receiver: Receiver?
+  /// Snapshot of the receiver and its filters for use by the parsers.
+  var receiveContext: ReceiveContext {
+    state.withLock { .init(receiver: $0.receiver, channelFilter: $0.channelFilter, groupFilter: $0.groupFilter) }
+  }
 
-  /// Delegate which will receive notification about MIDI connectivity
-  public weak var monitor: Monitor?
-  private lazy var eventQueue: DispatchQueue = {
+  private let inputPortName: String
+  private let quarantineDuration: Duration
+  private let eventQueue: DispatchQueue
+  private let state: OSAllocatedUnfairLock<State>
+
+  /**
+   Create new instance. Call `start()` to initialize CoreMIDI and create an input port to receive MIDI traffic.
+
+   - parameter clientName: the name for the MIDI client. This will be visible to in CoreMIDI queries
+   - parameter uniqueId: the unique ID to use for the input port of the client
+   - parameter midiProto: the Apple MIDI protocol / API to use
+   - parameter quarantineDuration: how long to ignore traffic from a newly-connected source
+   */
+  public init(clientName: String, uniqueId: MIDIUniqueID, midiProto: MIDIProto = .v1_0, quarantineDuration: Duration = .zero) {
+    self.midiProto = midiProto
+    self.clientName = clientName
+    self.status = MIDIStatus()
+    self.inputPortName = clientName + " In"
+    self.quarantineDuration = quarantineDuration
+    self.state = .init(initialState: .init(ourUniqueId: uniqueId))
+
     let name = clientName.isEmpty ? UUID().uuidString : clientName.onlyAlphaNumerics
     let eventQueueName = "\(Bundle.main.bundleIdentifier ?? "com.braysoft.MorkAndMIDI").midi.\(name).events"
-    return DispatchQueue(
+    self.eventQueue = DispatchQueue(
       label: eventQueueName,
       qos: .userInitiated,
       attributes: [],
       autoreleaseFrequency: .workItem,
       target: .global(qos: .userInitiated)
     )
-  }()
-
-  /**
-   Create new instance. Initializes CoreMIDI and creates an input port to receive MIDI traffic.
-
-   - parameter clientName: the name for the MIDI client. This will be visible to in CoreMIDI queries
-   - parameter uniqueId: the unique ID to use for the input port of the client
-   - parameter midiProto: the Apple MIDI protocol / API to use
-   */
-  public init(clientName: String, uniqueId: MIDIUniqueID, midiProto: MIDIProto = .v1_0, quarantineDuration: Duration = .zero) {
-    self.midiProto = midiProto
-    self.clientName = clientName
-    self.ourUniqueId = uniqueId
-    self.quarantineDuration = quarantineDuration
-    super.init()
   }
 
   /**
    Tear down MIDI plumbing.
    */
   deinit {
-    monitor?.willUninitialize()
+    notifyMonitor { $0.willUninitialize() }
+  }
+}
+
+// MARK: - Main actor delivery
+
+extension MIDI {
+
+  /**
+   Deliver an event to the current monitor on the main actor. Events are queued on the main dispatch queue so they
+   arrive in the order they were posted, regardless of the thread that posted them.
+
+   - parameter event: the closure to run with the monitor
+   */
+  private func notifyMonitor(_ event: @escaping @MainActor @Sendable (any Monitor) -> Void) {
+    guard let monitor else { return }
+    DispatchQueue.main.async {
+      MainActor.assumeIsolated { event(monitor) }
+    }
+  }
+
+  /**
+   Schedule an update of `status` on the main actor. Multiple requests made before the update runs are coalesced into
+   one, and the update always reads the latest state.
+   */
+  private func scheduleStatusUpdate() {
+    let shouldSchedule = state.withLock { state in
+      guard !state.statusUpdatePending else { return false }
+      state.statusUpdatePending = true
+      return true
+    }
+    guard shouldSchedule else { return }
+    DispatchQueue.main.async { [weak self] in
+      MainActor.assumeIsolated { self?.updateStatus() }
+    }
+  }
+
+  @MainActor
+  private func updateStatus() {
+    let snapshot = state.withLock { state in
+      state.statusUpdatePending = false
+      return (state.activeConnections, state.channels, state.groups)
+    }
+    status.update(activeConnections: snapshot.0, channels: snapshot.1, groups: snapshot.2)
   }
 }
 
@@ -169,23 +290,24 @@ extension MIDI {
   /**
    Begin MIDI processing.
    */
+  @MainActor
   @discardableResult
   public func start() -> Bool {
-    guard Thread.isMainThread else { fatalError("MIDI must start on the main thread for proper operation.") }
     guard inputPort == MIDIPortRef() else { return false }
     guard createClient() else { return false }
-    monitor?.didInitialize()
+    notifyMonitor { $0.didInitialize() }
 
     guard createInputPort() else { return false }
     initializeInputPort()
-    monitor?.didCreate(inputPort: inputPort)
+    let inputPort = self.inputPort
+    notifyMonitor { $0.didCreate(inputPort: inputPort) }
 
     configureNetworkConnections()
     self.eventQueue.async { [weak self] in
       self?.updateConnections()
     }
 
-    monitor?.didStart()
+    notifyMonitor { $0.didStart() }
     return true
   }
 
@@ -193,11 +315,16 @@ extension MIDI {
    End MIDI processing.
    */
   public func stop() {
+    let inputPort = state.withLock { state in
+      let inputPort = state.inputPort
+      state.inputPort = MIDIPortRef()
+      return inputPort
+    }
+
     if inputPort != MIDIPortRef() {
-      monitor?.willDelete(inputPort: inputPort)
+      notifyMonitor { $0.willDelete(inputPort: inputPort) }
       MIDIPortDispose(inputPort)
         .wasSuccessful(log, "MIDIPortDispose")
-      inputPort = MIDIPortRef()
 
       // NOTE: according to note about MIDIClientDispose this should not be called since it could leave the app without
       // MIDI connectivity. All will be cleaned up upon app exit.
@@ -205,34 +332,44 @@ extension MIDI {
       //  .wasSuccessful(log, "MIDIClientDispose")
     }
 
-    channels.removeAll()
-    groups.removeAll()
-    activeConnections.removeAll()
-    _ = connectionState.map { $0.1.refCon.deallocate() }
-    connectionState.removeAll()
+    state.withLock { state in
+      state.channels.removeAll()
+      state.groups.removeAll()
+      state.activeConnections.removeAll()
+      state.connectionState.removeAll()
+    }
+    scheduleStatusUpdate()
 
-    monitor?.didStop()
+    notifyMonitor { $0.didStop() }
   }
 
   /**
    Associate a channel number with the unique ID of a connection endpoint. Called by a parser to convey what group/channel is
-   currenty being sent from a connection.
+   currenty being sent from a connection. The monitor is only notified when the values change.
 
    - parameter uniqueId: the uniqueId of the endpoints
+   - parameter group: the group number
    - parameter channel: the channel number
    */
   public func updateEndpointInfo(uniqueId: MIDIUniqueID, group: Int, channel: Int) {
+    let changed = state.withLock { state in
+      guard state.groups[uniqueId] != group || state.channels[uniqueId] != channel else { return false }
+      state.groups[uniqueId] = group
+      state.channels[uniqueId] = channel
+      return true
+    }
+    guard changed else { return }
+
     log.debug("updateEndpointInfo - uniqueId: \(uniqueId.asHex) group: \(group) channel: \(channel)")
-    groups[uniqueId] = group
-    channels[uniqueId] = channel
-    monitor?.didSee(uniqueId: uniqueId, group: group, channel: channel)
+    scheduleStatusUpdate()
+    notifyMonitor { $0.didSee(uniqueId: uniqueId, group: group, channel: channel) }
   }
 
   /**
    Establish a connection to the endpoint with the given unique ID
 
    - parameter uniqueId: the unique ID of the endpoint
-   - parameter unchecked: if `true` then do not ask a `monitor` to validate the connection
+   - parameter unchecked: if `true` then do not consult the `connectionFilter`
    - returns: true if established
    */
   public func connect(to uniqueId: MIDIUniqueID, unchecked: Bool = false) -> Bool {
@@ -243,7 +380,8 @@ extension MIDI {
     }
     return eventQueue.sync {
       guard self.connectSource(endpoint: endpoints[0], unchecked: unchecked) != nil else { return false }
-      self.activeConnections.insert(uniqueId)
+      self.state.withLock { _ = $0.activeConnections.insert(uniqueId) }
+      self.scheduleStatusUpdate()
       return true
     }
   }
@@ -252,12 +390,10 @@ extension MIDI {
    Remove a connection from the endpoint with the given unique ID
 
    - parameter uniqueId: the unique ID of the endpoint
-   - returns: true if disconnected
    */
   public func disconnect(from uniqueId: MIDIUniqueID) {
     eventQueue.sync {
       _ = self.disconnectSource(uniqueId: uniqueId)
-      self.activeConnections.remove(uniqueId)
     }
   }
 }
@@ -283,6 +419,7 @@ extension MIDI {
    Create a new MIDI client to host all of the MIDI connections.
    */
   func createClient() -> Bool {
+    var client: MIDIClientRef = .init()
     let result = MIDIClientCreateWithBlock(clientName as CFString, &client) { [weak self] notificationPointer in
       guard let self = self else { return }
       let notification = notificationPointer.pointee
@@ -306,20 +443,23 @@ extension MIDI {
       }
     }
 
+    state.withLock { [client] in $0.client = client }
     return result.wasSuccessful(log, "MIDIClientCreateWithBlock")
   }
 
   func createInputPort() -> Bool {
     guard inputPort == MIDIEndpointRef() else { return false }
+    let client = self.client
     let inputPortName = inputPortName as CFString
+    var inputPort: MIDIPortRef = .init()
     let result: OSStatus
     if let midiProtocol = midiProto.midiProtocolId {
       log.debug("creating input port with protocol \(midiProtocol.rawValue) (event lists)")
       result = MIDIInputPortCreateWithProtocol(client, inputPortName, midiProtocol, &inputPort) { [weak self] eventList, refCon in
         guard let self, let refCon else { return }
-        let endpoint = MIDIEndpointRef.unbox(refCon)
+        let endpoint = MIDIEndpointRef(refCon: refCon)
 
-        guard let state = self.connectionState[endpoint],
+        guard let state = self.state.withLock({ $0.connectionState[endpoint] }),
               case let Parser.v2(parser) = state.parser else {
           log.info("MIDIInputPortCreateWithProtocol incomiing traffic - unknown connection \(endpoint.asHex)")
           return
@@ -336,9 +476,9 @@ extension MIDI {
       log.debug("creating legacy input port (packet lists)")
       result = MIDIInputPortCreateWithBlock(client, inputPortName, &inputPort) { [weak self] packetList, refCon in
         guard let self, let refCon else { return }
-        let endpoint = MIDIEndpointRef.unbox(refCon)
+        let endpoint = MIDIEndpointRef(refCon: refCon)
 
-        guard let state = self.connectionState[endpoint],
+        guard let state = self.state.withLock({ $0.connectionState[endpoint] }),
               case let Parser.v1(parser) = state.parser else {
           log.info("MIDIInputPortCreateWithBlock incoming traffic - unknown connection \(endpoint.asHex)")
           return
@@ -353,6 +493,7 @@ extension MIDI {
       }
     }
 
+    state.withLock { [inputPort] in $0.inputPort = inputPort }
     return result.wasSuccessful(log, "MIDIInputPortCreateWithProtocol")
   }
 }
@@ -375,23 +516,30 @@ extension MIDI {
 
   private func updateConnections() {
     log.info("updateConnections - BEGIN")
-    monitor?.willUpdateConnections()
+    notifyMonitor { $0.willUpdateConnections() }
 
     // Doing this just to dump the current state
     _ = self.sourceConnections
 
+    let ourUniqueId = self.ourUniqueId
     let sources = KnownSources.all.filter { $0.uniqueId != ourUniqueId }
     let added = sources.compactMap { connectSource(endpoint: $0) }
 
-    let disappeared = activeConnections.subtracting(sources.uniqueIds)
+    let disappeared = Array(activeConnections.subtracting(sources.uniqueIds))
     let removed = disappeared.flatMap { disconnectSource(uniqueId: $0) }
 
-    activeConnections.formUnion(added.map { $0.uniqueId })
-    activeConnections.subtract(removed.map { $0.uniqueId })
+    let addedIds = added.map { $0.uniqueId }
+    let removedIds = removed.map { $0.uniqueId }
+    let activeConnections = state.withLock { state in
+      state.activeConnections.formUnion(addedIds)
+      state.activeConnections.subtract(removedIds)
+      return state.activeConnections
+    }
+    scheduleStatusUpdate()
 
     log.debug("activeConnections: \(activeConnections.map(\.asHex))")
 
-    monitor?.didUpdateConnections(connected: added, disappeared: disappeared.map { $0 })
+    notifyMonitor { $0.didUpdateConnections(connected: added, disappeared: disappeared) }
   }
 
   private func connectSource(endpoint: MIDIEndpointRef, unchecked: Bool = false) -> MIDIEndpointRef? {
@@ -405,26 +553,24 @@ extension MIDI {
       return nil
     }
 
-    guard unchecked || (monitor?.shouldConnect(to: uniqueId) ?? true) else {
-      log.info("connectSource END - blocked by monitor")
+    guard unchecked || (connectionFilter?(uniqueId) ?? true) else {
+      log.info("connectSource END - blocked by connectionFilter")
       return nil
     }
 
     log.info("connecting endpoint - \(endpoint.logInfo)")
 
-    if let state = connectionState.removeValue(forKey: endpoint) {
-      state.refCon.deallocate()
-    }
-
-    let refCon = endpoint.boxed
+    // Legacy only supports MIDI v1 messages so we need MIDI1Parser. Otherwsise, use the MIDI2Parser which supports v1 and v2.
     let parser: Parser = self.midiProto == .legacy ? .v1(.init(midi: self)) : .v2(.init(midi: self))
-    connectionState[endpoint] = .init(parser: parser, refCon: refCon, quarantineDuration: quarantineDuration)
+    let connectionState = ConnectionState(parser: parser, quarantineDuration: quarantineDuration)
+    state.withLock { $0.connectionState[endpoint] = connectionState }
 
-    let success = MIDIPortConnectSource(inputPort, endpoint, endpoint.boxed)
+    let success = MIDIPortConnectSource(inputPort, endpoint, endpoint.refCon)
       .wasSuccessful(log, "MIDIPortConnectSource")
     if success {
-      // Legacy only supports MIDI v1 messages so we need MIDI1Parser. Otherwsise, use the MIDI2Parser which supports v1 and v2.
-      monitor?.didConnect(to: endpoint.uniqueId)
+      notifyMonitor { $0.didConnect(to: uniqueId) }
+    } else {
+      state.withLock { _ = $0.connectionState.removeValue(forKey: endpoint) }
     }
 
     log.info("connectSource END - \(endpoint.logInfo): success: \(success)")
@@ -434,28 +580,33 @@ extension MIDI {
   private func disconnectSource(uniqueId: MIDIUniqueID) -> [MIDIEndpointRef] {
     log.info("disconnectSource BEGIN - \(uniqueId.asHex)")
 
-    activeConnections.remove(uniqueId)
-    groups.removeValue(forKey: uniqueId)
-    channels.removeValue(forKey: uniqueId)
+    // Scan the known connections for endpoints that have the give uniqueId value and clean up their connection state.
+    let (found, inputPort) = state.withLock { state in
+      state.activeConnections.remove(uniqueId)
+      state.groups.removeValue(forKey: uniqueId)
+      state.channels.removeValue(forKey: uniqueId)
+      let found = state.connectionState.keys.filter { $0.uniqueId == uniqueId }
+      found.forEach { state.connectionState.removeValue(forKey: $0) }
+      return (found, state.inputPort)
+    }
+    scheduleStatusUpdate()
 
-    // Scan the known connections for endpoints that have the give uniqueId value.
-    // Disconnect from the endpoint and clean up their connection state.
-    // Return the collection of endpoint values that were affected.
-    let found = connectionState.filter { $0.0.uniqueId == uniqueId }
-    return found.map { endpoint, state in
+    // Disconnect from the endpoints outside of the lock. Return the collection of endpoint values that were affected.
+    for endpoint in found {
       _ = MIDIPortDisconnectSource(inputPort, endpoint)
         .wasSuccessful(log, "MIDIPortDisconnectSource")
-      state.refCon.deallocate()
-      connectionState.removeValue(forKey: endpoint)
-      return endpoint
     }
+
+    return Array(found)
   }
 
   private func initializeInputPort() {
     log.debug("initializeInputPort BEGIN")
 
+    var inputPort = self.inputPort
     if KnownDestinations.matching(uniqueId: ourUniqueId).isEmpty {
-      ourUniqueId = inputPort.uniqueId
+      let uniqueId = inputPort.uniqueId
+      state.withLock { $0.ourUniqueId = uniqueId }
     } else {
       inputPort.uniqueId = ourUniqueId
     }
@@ -467,6 +618,7 @@ extension MIDI {
   }
 
   private func configureNetworkConnections() {
+    let enableNetworkConnections = self.enableNetworkConnections
     let mns = MIDINetworkSession.default()
     mns.isEnabled = enableNetworkConnections
     mns.connectionPolicy = enableNetworkConnections ? .anyone : .noOne

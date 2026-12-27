@@ -10,21 +10,21 @@ class MIDI1ParserTests: MIDITestCase {
   var packetBuilder: MIDIPacket.Builder!
   let sourceUniqueId: MIDIUniqueID = 10101
 
-  override func setUp() {
-    super.setUp()
+  override func setUpMIDITest() {
+    super.setUpMIDITest()
     parser = .init(midi: midi)
     packetBuilder = .init(maximumNumberMIDIBytes: 1024)
     packetBuilder.timeStamp = 0
   }
 
-  override func tearDown() {
+  override func tearDownMIDITest() {
     midi.receiver = nil
     receiver = nil
-    super.tearDown()
+    super.tearDownMIDITest()
   }
 
   func sendMessage(bytes: [UInt8], channel: Int = -1) {
-    receiver.channel = channel
+    midi.channelFilter = channel
     var index = 0;
     while index < bytes.count {
       switch (bytes.count - index) {
@@ -104,7 +104,7 @@ class MIDI1ParserTests: MIDITestCase {
     sendMessage(bytes: [0x91, 64, 32, 0x81, 64, 0])
   }
 
-  class DummyReceiver: MorkAndMIDI.ReceiverWithDefaults {}
+  final class DummyReceiver: MorkAndMIDI.ReceiverWithDefaults {}
 
   func testDefaultReceiverStubs() {
     let receiver = DummyReceiver()

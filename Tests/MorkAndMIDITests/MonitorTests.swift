@@ -2,16 +2,17 @@
 
 @testable import MorkAndMIDI
 import CoreMIDI
+import Observation
 import XCTest
 
 class MonitorTests: MIDITestCase {
 
-  override func setUp() {
-    super.setUp()
+  override func setUpMIDITest() {
+    super.setUpMIDITest()
   }
 
-  override func tearDown() {
-    super.tearDown()
+  override func tearDownMIDITest() {
+    super.tearDownMIDITest()
   }
 
   func testDidInitialize() {
@@ -51,21 +52,62 @@ class MonitorTests: MIDITestCase {
     checkUntil(elapsed: 10) { !midi.activeConnections.contains(source1.uniqueId) }
   }
 
-  func testShouldConnectTo() {
+  func testConnectionFilter() {
     createSource1()
     createSource2()
 
     midi.stop()
     createMIDIWithoutStarting()
 
-    let monitor = TestMonitor()
-    midi.monitor = monitor
-    monitor.shouldConnectTo = [uniqueId + 1]
+    let allowed = uniqueId + 1
+    midi.connectionFilter = { $0 == allowed }
 
     midi.start()
 
     checkUntil(elapsed: 5.0) { midi.activeConnections.contains(uniqueId + 1) }
     XCTAssertFalse(midi.activeConnections.contains(uniqueId + 2))
+  }
+
+  func testDidSeeOnlyReportsChanges() {
+    let monitor = TestMonitor()
+    midi.monitor = monitor
+    let source: MIDIUniqueID = 5_551_212
+
+    midi.updateEndpointInfo(uniqueId: source, group: 1, channel: 2)
+    midi.updateEndpointInfo(uniqueId: source, group: 1, channel: 2)
+    midi.updateEndpointInfo(uniqueId: source, group: 1, channel: 3)
+    midi.updateEndpointInfo(uniqueId: source, group: 1, channel: 3)
+
+    // Deliveries are queued on the main queue; let them drain.
+    checkUntil(elapsed: 5.0) { monitor.didSeeValues.count >= 2 }
+    delay(sec: 0.2)
+    XCTAssertEqual(monitor.didSeeValues.map(\.channel), [2, 3])
+  }
+
+  func testStatusMirrorsState() {
+    createSource1()
+    let source = source1.uniqueId
+    checkUntil(elapsed: 5.0) { midi.status.activeConnections.contains(source) }
+
+    midi.updateEndpointInfo(uniqueId: source, group: 4, channel: 5)
+    checkUntil(elapsed: 5.0) { midi.status.channels[source] == 5 }
+    XCTAssertEqual(midi.status.groups[source], 4)
+
+    midi.stop()
+    checkUntil(elapsed: 5.0) { midi.status.activeConnections.isEmpty }
+    XCTAssertTrue(midi.status.channels.isEmpty)
+    XCTAssertTrue(midi.status.groups.isEmpty)
+  }
+
+  func testStatusNotifiesObservers() {
+    let changed = expectation(description: "status changed")
+    withObservationTracking {
+      _ = midi.status.channels
+    } onChange: {
+      changed.fulfill()
+    }
+    midi.updateEndpointInfo(uniqueId: 5_551_213, group: 0, channel: 9)
+    wait(for: [changed], timeout: 5.0)
   }
 
   func testSourceConnections() {
@@ -121,7 +163,7 @@ class MonitorTests: MIDITestCase {
     checkUntil(elapsed: 5.0) { midi.channels[source1.uniqueId] != nil }
   }
 
-  class DummyMonitor: MorkAndMIDI.MonitorWithDefaults {}
+  final class DummyMonitor: MorkAndMIDI.MonitorWithDefaults {}
 
   func testMonitorProtocolDefaultStubs() {
     let dummy = DummyMonitor()
@@ -135,6 +177,5 @@ class MonitorTests: MIDITestCase {
     dummy.didStart()
     dummy.didStop()
     dummy.didUpdateConnections(connected: [], disappeared: [])
-    _ = dummy.shouldConnect(to: .init())
   }
 }

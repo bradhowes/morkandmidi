@@ -7,7 +7,7 @@ import CoreMIDI
 // - modern mode that processes event lists with MIDI v1 messages
 // - modern mode that processes event lists with MIDI v2 messages
 //
-public enum MIDIProto: Int32, @unchecked Sendable {
+public enum MIDIProto: Int32, Sendable {
   case legacy = 0
   case v1_0 = 1
   case v2_0 = 2

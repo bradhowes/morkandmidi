@@ -7,12 +7,12 @@ import XCTest
 #if os(macOS)
 class MIDITests: MIDITestCase {
 
-  override func setUp() {
-    super.setUp()
+  override func setUpMIDITest() {
+    super.setUpMIDITest()
   }
 
-  override func tearDown() {
-    super.tearDown()
+  override func tearDownMIDITest() {
+    super.tearDownMIDITest()
   }
 
   func testWithEmptyName() {

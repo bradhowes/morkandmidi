@@ -5,7 +5,7 @@ import CoreMIDI
 /**
  Parser of Universal MIDI Packet (v2 of MIDI spec)
  */
-public struct MIDI2Parser {
+public struct MIDI2Parser: Sendable {
   private let allChannelGroupFilter = -1
   private let neverChannelGroupFilter = -2
 
@@ -90,16 +90,17 @@ public extension MIDI2Parser {
    - parameter uniqueId: the unique ID of the MIDI endpoint that sent the messages
    */
   func parse(source: MIDIUniqueID, words: MIDIEventPacket.WordCollection) {
-    let receiver = midi.receiver
-    let receiverGroup = receiver?.group ?? neverChannelGroupFilter
-    let receiverChannel = receiver?.channel ?? neverChannelGroupFilter
+    let context = midi.receiveContext
+    let receiver = context.receiver
+    let receiverGroup = receiver == nil ? neverChannelGroupFilter : context.groupFilter
+    let receiverChannel = receiver == nil ? neverChannelGroupFilter : context.channelFilter
 
     func acceptsMessage(_ word: UInt32) -> Receiver? {
       let messageGroup = Int(word.byte0.lowNibble)
       let messageChannel = Int(word.byte1.lowNibble)
       midi.updateEndpointInfo(uniqueId: source, group: messageGroup, channel: messageChannel)
       return ((receiverGroup == allChannelGroupFilter || receiverGroup == messageGroup) &&
-              (receiverChannel == allChannelGroupFilter || receiverChannel == messageChannel)) ? midi.receiver : nil
+              (receiverChannel == allChannelGroupFilter || receiverChannel == messageChannel)) ? receiver : nil
     }
 
     var index = words.startIndex

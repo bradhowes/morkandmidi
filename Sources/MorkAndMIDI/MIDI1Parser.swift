@@ -3,7 +3,7 @@
 import CoreMIDI
 
 /// Legacy parser for MIDI 1.0 messages.
-class MIDI1Parser {
+final class MIDI1Parser: Sendable {
   private let noReceiver: Int  = -2
   private let allChannels: Int  = -1
   private let midi: MIDI
@@ -28,13 +28,13 @@ class MIDI1Parser {
     }
 
     log.debug("packet - \(byteCount) bytes")
-    processBytes(source: source, bytes: bytes)
+    processBytes(source: source, bytes: bytes, context: midi.receiveContext)
   }
 }
 
 extension MIDI1Parser {
 
-  private func processBytes(source: MIDIUniqueID, bytes: MIDIPacket.ByteCollection) {
+  private func processBytes(source: MIDIUniqueID, bytes: MIDIPacket.ByteCollection, context: MIDI.ReceiveContext) {
     var index = bytes.startIndex
     while index < bytes.endIndex {
       let status = bytes[index]
@@ -44,8 +44,8 @@ extension MIDI1Parser {
       guard let command = MsgKind(status) else { return }
 
       let needed = command.byteCount
-      if acceptsCommand(source: source, status: status, command: command),
-         let receiver = midi.receiver,
+      if acceptsCommand(source: source, status: status, command: command, context: context),
+         let receiver = context.receiver,
          index + needed <= bytes.endIndex {
         let channel = command.hasChannel ? UInt8(status & 0x0F) : 0
         dispatch(source: source, command: command, channel: channel, receiver: receiver, bytes: bytes, index: index)
@@ -60,9 +60,10 @@ extension MIDI1Parser {
     }
   }
 
-  private func acceptsCommand(source: MIDIUniqueID, status: UInt8, command: MIDI1Parser.MsgKind) -> Bool {
+  private func acceptsCommand(source: MIDIUniqueID, status: UInt8, command: MIDI1Parser.MsgKind,
+                              context: MIDI.ReceiveContext) -> Bool {
     guard command.hasChannel else { return true }
-    let receiverChannel = midi.receiver?.channel ?? noReceiver
+    let receiverChannel = context.receiver == nil ? noReceiver : context.channelFilter
     let packetChannel = Int(status & 0x0F)
     midi.updateEndpointInfo(uniqueId: source, group: -1, channel: packetChannel)
     log.debug("message: \(command.rawValue) packetChannel: \(packetChannel)")
