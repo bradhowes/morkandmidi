@@ -3,12 +3,15 @@
 /**
  Collects the payload of a system exclusive (SysEx) message that may arrive over multiple packets.
 
- Use `allocated()` to create a buffer whose storage is reserved up front so that collecting a payload does not allocate
- on CoreMIDI's high-priority receive thread. The storage is reused for each new payload.
+ Use `allocated(maxSize:)` to create a buffer whose storage is reserved up front so that collecting a payload does not
+ allocate on CoreMIDI's high-priority receive thread. The storage is reused for each new payload.
  */
 struct SysExBuffer: Sendable {
+  /// Default maximum number of SysEx payload bytes that will be collected
+  static let defaultMaxSize = 4096 * 4 // 16K
+
   /// Maximum number of SysEx payload bytes that will be collected. Payloads that are larger are dropped.
-  static let maxSize = 4096 * 4 // 16K
+  let maxSize: Int
 
   /// True while collecting a SysEx payload that has not yet been terminated
   private(set) var active = false
@@ -17,13 +20,24 @@ struct SysExBuffer: Sendable {
   /// The payload bytes collected so far
   private(set) var bytes: [UInt8] = []
 
-  /// Create an empty buffer with no reserved storage
-  init() {}
+  /**
+   Create an empty buffer with no reserved storage. Use `allocated(maxSize:)` for a buffer that will collect payloads.
 
-  /// - returns: a new buffer with storage for `maxSize` bytes
-  static func allocated() -> SysExBuffer {
-    var buffer = SysExBuffer()
-    buffer.bytes.reserveCapacity(maxSize)
+   - parameter maxSize: the maximum number of payload bytes to collect
+   */
+  init(maxSize: Int = 0) {
+    self.maxSize = max(0, maxSize)
+  }
+
+  /**
+   Create a buffer with storage reserved for a payload of the maximum size.
+
+   - parameter maxSize: the maximum number of payload bytes to collect
+   - returns: a new buffer with storage for `maxSize` bytes
+   */
+  static func allocated(maxSize: Int) -> SysExBuffer {
+    var buffer = SysExBuffer(maxSize: maxSize)
+    buffer.bytes.reserveCapacity(buffer.maxSize)
     return buffer
   }
 
@@ -36,7 +50,7 @@ struct SysExBuffer: Sendable {
 
   /// Add a payload byte. Bytes beyond `maxSize` are dropped and the payload is flagged as invalid.
   mutating func append(_ byte: UInt8) {
-    if bytes.count < Self.maxSize {
+    if bytes.count < maxSize {
       bytes.append(byte)
     } else {
       invalid = true

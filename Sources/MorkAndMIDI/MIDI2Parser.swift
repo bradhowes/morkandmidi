@@ -124,9 +124,10 @@ public struct MIDI2Parser: Sendable {
     self.midi = midi
     // Allocate a SysEx buffer for each group up front so that collecting a payload does not allocate on CoreMIDI's
     // thread. UMP allows SysEx messages on different groups to be interleaved.
-    self.sysExBuffers = .init(initialState: (0..<16).map { _ in SysExBuffer.allocated() })
+    let maxSize = midi.maxSysExSize
+    self.sysExBuffers = .init(initialState: (0..<16).map { _ in SysExBuffer.allocated(maxSize: maxSize) })
     // Likewise for SysEx8 payloads, but from a fixed pool since there may be up to 256 interleaved payloads per group.
-    self.sysEx8Pool = .init(initialState: .allocated())
+    self.sysEx8Pool = .init(initialState: .allocated(maxSize: maxSize))
   }
 
   /// - returns: true if the last packet processed ended inside a SysEx message for the given group (visible for
@@ -255,7 +256,7 @@ private extension MIDI2Parser {
    payload. As with SysEx7, a payload arrives either in a single "complete" message, or as a "start" message followed by
    zero or more "continue" messages and an "end" message. Payloads are identified by their group and stream ID, and
    each is collected in a buffer from a fixed pool. When the payload is complete, it is sent to the receiver unless it
-   is invalid (larger than `SysExBuffer.maxSize` bytes, or containing a message with an invalid byte count), in which
+   is invalid (larger than `MIDI.maxSysExSize` bytes, or containing a message with an invalid byte count), in which
    case it is dropped. A payload that starts when all buffers of the pool are in use is dropped.
 
    Mixed Data Set messages are not supported and are skipped.
@@ -338,7 +339,7 @@ private extension MIDI2Parser {
    Process a Data 64-bit (MT 3) message that carries up to 6 bytes of a 7-bit SysEx payload. A payload arrives either in
    a single "complete" message, or as a "start" message followed by zero or more "continue" messages and an "end"
    message. When the payload is complete, it is sent to the receiver unless it is invalid (larger than
-   `SysExBuffer.maxSize` bytes, or containing a message with an invalid byte count), in which case it is dropped.
+   `MIDI.maxSysExSize` bytes, or containing a message with an invalid byte count), in which case it is dropped.
 
    - parameter source: the unique ID of the MIDI endpoint that sent the message
    - parameter data1: the first word of the message

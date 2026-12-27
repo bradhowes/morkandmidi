@@ -20,7 +20,7 @@ final class MIDI1Parser: Sendable {
   init(midi: MIDI) {
     self.midi = midi
     // Allocate the SysEx buffer up front so that collecting a payload does not allocate on CoreMIDI's thread.
-    self.sysExState = .init(initialState: .allocated())
+    self.sysExState = .init(initialState: .allocated(maxSize: midi.maxSysExSize))
   }
 
   /**
@@ -96,7 +96,7 @@ extension MIDI1Parser {
    Process the payload of a SysEx message, collecting the payload bytes. Real-time messages found in the payload are
    dispatched, since MIDI 1.0 allows them to appear anywhere, including inside a SysEx message.
 
-   When EOX (0xF7) is seen, the collected payload is sent to the receiver unless it exceeded `SysExBuffer.maxSize`
+   When EOX (0xF7) is seen, the collected payload is sent to the receiver unless it exceeded `MIDI.maxSysExSize`
    bytes, in which case it is dropped. Any other non-real-time status byte terminates the SysEx message without an EOX;
    the payload is considered incomplete and is dropped.
 
@@ -125,7 +125,7 @@ extension MIDI1Parser {
         }
       } else if byte == 0xF7 {
         if sysEx.invalid {
-          log.info("dropping SysEx payload larger than \(SysExBuffer.maxSize) bytes")
+          log.info("dropping SysEx payload larger than \(sysEx.maxSize) bytes")
         } else {
           log.debug("SysEx - \(sysEx.bytes.count) bytes")
           context.receiver?.systemExclusive(source: source, data: sysEx.bytes, group: 0)

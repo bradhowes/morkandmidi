@@ -26,11 +26,16 @@ struct SysEx8Pool: Sendable {
   /// Create an empty pool with no buffers
   init() {}
 
-  /// - returns: a new pool with `size` buffers, each with storage for `SysExBuffer.maxSize` bytes
-  static func allocated() -> SysEx8Pool {
+  /**
+   Create a pool whose buffers have storage reserved for payloads of the maximum size.
+
+   - parameter maxSize: the maximum number of payload bytes each buffer will collect
+   - returns: a new pool with `size` buffers, each with storage for `maxSize` bytes
+   */
+  static func allocated(maxSize: Int) -> SysEx8Pool {
     var pool = SysEx8Pool()
     pool.keys = .init(repeating: nil, count: size)
-    pool.buffers = (0..<size).map { _ in .allocated() }
+    pool.buffers = (0..<size).map { _ in .allocated(maxSize: maxSize) }
     return pool
   }
 

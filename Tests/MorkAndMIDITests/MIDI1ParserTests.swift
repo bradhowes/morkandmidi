@@ -239,20 +239,20 @@ class MIDI1ParserTests: MIDITestCase {
   }
 
   func testSysExPayloadOfMaximumSizeIsDelivered() {
-    let payload = (0..<SysExBuffer.maxSize).map { UInt8($0 & 0x7F) }
+    let payload = (0..<midi.maxSysExSize).map { UInt8($0 & 0x7F) }
     sendSysEx(payload: payload)
     XCTAssertEqual(receiver.sysExPayloads, [payload])
   }
 
   func testOversizedSysExPayloadIsDropped() {
-    let payload = [UInt8](repeating: 0x11, count: SysExBuffer.maxSize + 1)
+    let payload = [UInt8](repeating: 0x11, count: midi.maxSysExSize + 1)
     sendSysEx(payload: payload, trailer: [0x91, 64, 32])
     XCTAssertEqual(receiver.received, ["noteOn 64 32"])
     XCTAssertFalse(parser.isInSysEx)
   }
 
   func testOversizedSysExPayloadSpanningPacketsIsDropped() {
-    let chunk = [UInt8](repeating: 0x22, count: SysExBuffer.maxSize / 2)
+    let chunk = [UInt8](repeating: 0x22, count: midi.maxSysExSize / 2)
     sendMessage(bytes: [0xF0] + chunk)
     for _ in 0..<4 {
       sendMessage(bytes: chunk)
@@ -263,10 +263,21 @@ class MIDI1ParserTests: MIDITestCase {
   }
 
   func testSysExAfterOversizedSysExIsDelivered() {
-    let payload = [UInt8](repeating: 0x11, count: SysExBuffer.maxSize + 10)
+    let payload = [UInt8](repeating: 0x11, count: midi.maxSysExSize + 10)
     sendSysEx(payload: payload)
     sendMessage(bytes: [0xF0, 0x01, 0x02, 0xF7])
     XCTAssertEqual(receiver.sysExPayloads, [[0x01, 0x02]])
+  }
+
+  func testMaxSysExSizeIsConfigurable() {
+    XCTAssertEqual(MIDI(clientName: "", uniqueId: 1).maxSysExSize, MIDI.defaultMaxSysExSize)
+    XCTAssertEqual(MIDI(clientName: "", uniqueId: 1, maxSysExSize: -1).maxSysExSize, 0)
+
+    midi = MIDI(clientName: "", uniqueId: uniqueId, midiProto: .legacy, maxSysExSize: 4)
+    midi.receiver = receiver
+    parser = .init(midi: midi)
+    sendMessage(bytes: [0xF0, 1, 2, 3, 4, 0xF7, 0xF0, 1, 2, 3, 4, 5, 0xF7])
+    XCTAssertEqual(receiver.sysExPayloads, [[1, 2, 3, 4]])
   }
 
   func testSysExAfterUnterminatedSysExIsDelivered() {

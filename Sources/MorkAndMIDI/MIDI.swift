@@ -21,6 +21,11 @@ public final class MIDI: Sendable {
   public let midiProto: MIDIProto
   /// The name of the MIDI client
   public let clientName: String
+  /// The maximum size in bytes of a SysEx payload. Larger payloads are dropped. Every connection reserves storage for
+  /// payloads of this size: one buffer for MIDIProto.legacy, and 24 buffers (16 for SysEx7, 8 for SysEx8) otherwise.
+  public let maxSysExSize: Int
+  /// The default value for `maxSysExSize`
+  public static let defaultMaxSysExSize = SysExBuffer.defaultMaxSize
   /// Observable view of the connection state for use on the main actor (e.g. SwiftUI). It is updated asynchronously
   /// shortly after the state changes.
   public let status: MIDIStatus
@@ -214,10 +219,14 @@ connected: \(connected)
    - parameter uniqueId: the unique ID to use for the input port of the client
    - parameter midiProto: the Apple MIDI protocol / API to use
    - parameter quarantineDuration: how long to ignore traffic from a newly-connected source
+   - parameter maxSysExSize: the maximum size in bytes of a SysEx payload. Larger payloads are dropped. Negative values
+   are treated as zero.
    */
-  public init(clientName: String, uniqueId: MIDIUniqueID, midiProto: MIDIProto = .v1_0, quarantineDuration: Duration = .zero) {
+  public init(clientName: String, uniqueId: MIDIUniqueID, midiProto: MIDIProto = .v1_0, quarantineDuration: Duration = .zero,
+              maxSysExSize: Int = MIDI.defaultMaxSysExSize) {
     self.midiProto = midiProto
     self.clientName = clientName
+    self.maxSysExSize = max(0, maxSysExSize)
     self.status = MIDIStatus()
     self.inputPortName = clientName + " In"
     self.quarantineDuration = quarantineDuration
