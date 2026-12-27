@@ -6,6 +6,8 @@ import XCTest
 
 class ReceivingTests: MIDITestCase {
 
+  nonisolated override class var requiresVirtualSources: Bool { true }
+
   override func setUpMIDITest() {
     super.setUpMIDITest()
     receiver = .init()
@@ -160,9 +162,12 @@ class ReceivingTests: MIDITestCase {
     checkUntil(elapsed: 5.0) { midi.activeConnections.contains(source1.uniqueId) }
     sendMIDIEvents(source: source1, protocol: ._1_0)
     checkUntil(elapsed: 5.0) { midi.channels[source1.uniqueId] != nil }
+    // CoreMIDI translates the MIDI 2.0 note messages into MIDI 1.0 ones for the legacy packet-list port.
     XCTAssertEqual(receiver.received, [
       "noteOn 96 127",
-      "noteOff 96 0"
+      "noteOff 96 0",
+      "noteOn 3 17",
+      "noteOff 1 9"
     ])
   }
 

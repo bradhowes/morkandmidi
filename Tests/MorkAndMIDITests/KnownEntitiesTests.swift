@@ -12,6 +12,8 @@ import XCTest
 
 class KnownSourcesTests: MIDITestCase {
 
+  nonisolated override class var requiresVirtualSources: Bool { true }
+
   override func setUpMIDITest() {
     super.setUpMIDITest()
     createSource1()
