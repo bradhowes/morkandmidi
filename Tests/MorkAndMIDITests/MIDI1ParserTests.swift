@@ -23,8 +23,11 @@ class MIDI1ParserTests: MIDITestCase {
     super.tearDownMIDITest()
   }
 
+  /// Send the given bytes as a single MIDIPacket. Each call creates a new packet.
   func sendMessage(bytes: [UInt8], channel: Int = -1) {
     midi.channelFilter = channel
+    packetBuilder = .init(maximumNumberMIDIBytes: 1024)
+    packetBuilder.timeStamp = 0
     var index = 0;
     while index < bytes.count {
       switch (bytes.count - index) {
@@ -52,6 +55,12 @@ class MIDI1ParserTests: MIDITestCase {
     XCTAssertEqual(receiver.received, ["noteOn 64 32"])
   }
 
+  func testParserReportsGroupZero() {
+    sendMessage(bytes: [0x91, 64, 32, 0xF8, 0xC2, 5])
+    XCTAssertEqual(receiver.received, ["noteOn 64 32", "timingClock", "programChange 5"])
+    XCTAssertEqual(receiver.receivedGroups, [0, 0, 0])
+  }
+
   func testParserFilteringOutOnChannelMismatch() {
     sendMessage(bytes: [0x91, 64, 32, 0x92, 63, 31], channel: 2)
     XCTAssertEqual(receiver.received, ["noteOn 63 31"])
@@ -62,9 +71,14 @@ class MIDI1ParserTests: MIDITestCase {
     XCTAssertEqual(receiver.received, ["noteOn 64 32"])
   }
 
-  func testParserSkippingUnknownMessage() {
-    sendMessage(bytes: [0xF4, 0x91, 64, 32])
-    XCTAssertTrue(receiver.received.isEmpty)
+  func testParserSkipsUndefinedStatusBytes() {
+    sendMessage(bytes: [0xF4, 0x91, 64, 32, 0xF5, 0xF9, 0xFD, 0x81, 64, 0])
+    XCTAssertEqual(receiver.received, ["noteOn 64 32", "noteOff 64 0"])
+  }
+
+  func testParserSkipsStrayDataBytesAndEOX() {
+    sendMessage(bytes: [0x01, 0x02, 0x91, 64, 32, 0xF7, 0x81, 64, 0])
+    XCTAssertEqual(receiver.received, ["noteOn 64 32", "noteOff 64 0"])
   }
 
   func testParserSkippingIncompleteMessage() {
@@ -87,16 +101,80 @@ class MIDI1ParserTests: MIDITestCase {
     zeros[0] = 0xF0
     sendMessage(bytes: zeros, channel: -1)
     XCTAssertTrue(receiver.received.isEmpty)
+    // No EOX, so the SysEx message continues in the next packet
+    XCTAssertTrue(parser.isInSysEx)
   }
 
-  func testParserIgnoresMessagesAfterSysEx() {
-    var zeros = Array<UInt8>.init(repeating: 0, count: 64 + 3)
-    zeros[0] = 0xF0 // SYSEX
-    zeros[64] = 0x91 // NOTE ON
-    zeros[65] = 0x64
-    zeros[66] = 0x32
-    sendMessage(bytes: zeros, channel: -1)
+  func testParserDeliversMessagesAfterSysEx() {
+    sendMessage(bytes: [0xF0, 0x01, 0x02, 0x03, 0xF7, 0x91, 64, 32])
+    XCTAssertEqual(receiver.received, ["noteOn 64 32"])
+    XCTAssertFalse(parser.isInSysEx)
+  }
+
+  func testParserHandlesPacketsLargerThan64Bytes() {
+    var bytes: [UInt8] = [0xF0] + Array(repeating: 0x55, count: 297) + [0xF7]
+    bytes += [0x91, 64, 32]
+    sendMessage(bytes: bytes)
+    XCTAssertEqual(receiver.received, ["noteOn 64 32"])
+  }
+
+  func testParserDeliversRealTimeMessagesInsideSysEx() {
+    sendMessage(bytes: [0xF0, 0x01, 0xF8, 0x02, 0xFA, 0x03, 0xF7, 0x91, 64, 32])
+    XCTAssertEqual(receiver.received, ["timingClock", "startCurrentSequence", "noteOn 64 32"])
+    XCTAssertFalse(parser.isInSysEx)
+  }
+
+  func testUndefinedRealTimeBytesDoNotTerminateSysEx() {
+    sendMessage(bytes: [0xF0, 0x01, 0xF9, 0x02, 0xFD, 0x03])
+    XCTAssertTrue(parser.isInSysEx)
+    sendMessage(bytes: [0x04, 0xF7])
+    XCTAssertFalse(parser.isInSysEx)
     XCTAssertTrue(receiver.received.isEmpty)
+  }
+
+  func testParserHandlesSysExSpanningPackets() {
+    sendMessage(bytes: [0xF0, 0x01, 0x02])
+    XCTAssertTrue(parser.isInSysEx)
+    sendMessage(bytes: [0x03, 0x04, 0x05])
+    XCTAssertTrue(parser.isInSysEx)
+    sendMessage(bytes: [0x06, 0xF7, 0x91, 64, 32])
+    XCTAssertFalse(parser.isInSysEx)
+    sendMessage(bytes: [0xC1, 7])
+    XCTAssertEqual(receiver.received, ["noteOn 64 32", "programChange 7"])
+  }
+
+  func testParserDeliversRealTimeMessagesInSysExContinuationPacket() {
+    sendMessage(bytes: [0xF0, 0x01])
+    sendMessage(bytes: [0x02, 0xF8, 0x03])
+    XCTAssertTrue(parser.isInSysEx)
+    sendMessage(bytes: [0xF7])
+    XCTAssertFalse(parser.isInSysEx)
+    XCTAssertEqual(receiver.received, ["timingClock"])
+  }
+
+  func testStatusByteImplicitlyTerminatesSysEx() {
+    sendMessage(bytes: [0xF0, 0x01, 0x02, 0x91, 64, 32, 0x03])
+    // The note on ends the SysEx message; the trailing 0x03 is a stray data byte and is skipped.
+    XCTAssertFalse(parser.isInSysEx)
+    sendMessage(bytes: [0x81, 64, 0])
+    XCTAssertEqual(receiver.received, ["noteOn 64 32", "noteOff 64 0"])
+  }
+
+  func testNewSysExWhileInSysEx() {
+    sendMessage(bytes: [0xF0, 0x01, 0xF0, 0x02])
+    XCTAssertTrue(parser.isInSysEx)
+    sendMessage(bytes: [0xF7, 0x91, 64, 32])
+    XCTAssertFalse(parser.isInSysEx)
+    XCTAssertEqual(receiver.received, ["noteOn 64 32"])
+  }
+
+  func testSysExStateIsTrackedWithoutReceiver() {
+    midi.receiver = nil
+    sendMessage(bytes: [0xF0, 0x01])
+    XCTAssertTrue(parser.isInSysEx)
+    midi.receiver = receiver
+    sendMessage(bytes: [0x02, 0x03, 0xF7, 0x91, 64, 32])
+    XCTAssertEqual(receiver.received, ["noteOn 64 32"])
   }
 
   func testParserIgnoresNilReceiver() {

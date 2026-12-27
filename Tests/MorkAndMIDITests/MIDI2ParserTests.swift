@@ -204,17 +204,17 @@ class MIDI2ParserTests: MIDITestCase {
     XCTAssertEqual(receiver.received[1], "noteOn2 3 9029 4 26505")
     XCTAssertEqual(receiver.received[2], "polyphonicKeyPressure2 4 4294967295")
     XCTAssertEqual(receiver.received[3], "controlChange2 5 305419896")
-    XCTAssertEqual(receiver.received[4], "programChange2 255 65535")
-    XCTAssertEqual(receiver.received[5], "programChange 255")
+    XCTAssertEqual(receiver.received[4], "programChange2 127 16383")
+    XCTAssertEqual(receiver.received[5], "programChange2 127 nil")
     XCTAssertEqual(receiver.received[6], "channelPressure2 305419896")
     XCTAssertEqual(receiver.received[7], "pitchBendChange2 7")
 
-    XCTAssertEqual(receiver.received[8], "registeredPerNoteControllerChange 13 14 7")
-    XCTAssertEqual(receiver.received[9], "assignablePerNoteControllerChange 13 14 7")
-    XCTAssertEqual(receiver.received[10], "registeredControllerChange 3342 7")
-    XCTAssertEqual(receiver.received[11], "assignableControllerChange 3342 7")
-    XCTAssertEqual(receiver.received[12], "relativeRegisteredControllerChange 3342 7")
-    XCTAssertEqual(receiver.received[13], "relativeAssignableControllerChange 3342 -15584249")
+    XCTAssertEqual(receiver.received[8], "registeredPerNoteControllerChange 13 14 7 ch 8")
+    XCTAssertEqual(receiver.received[9], "assignablePerNoteControllerChange 13 14 7 ch 8")
+    XCTAssertEqual(receiver.received[10], "registeredControllerChange 13 14 7 ch 8")
+    XCTAssertEqual(receiver.received[11], "assignableControllerChange 13 14 7 ch 8")
+    XCTAssertEqual(receiver.received[12], "relativeRegisteredControllerChange 13 14 7 ch 8")
+    XCTAssertEqual(receiver.received[13], "relativeAssignableControllerChange 13 14 -15584249 ch 8")
   }
 
   func testPerNoteManagement() {
@@ -225,10 +225,10 @@ class MIDI2ParserTests: MIDITestCase {
     packetBuilder.withUnsafePointer { pointer in
       parser.parse(source: 456, words: pointer.words())
     }
-    XCTAssertEqual(receiver.received[0], "perNoteManagement 17 true false")
-    XCTAssertEqual(receiver.received[1], "perNoteManagement 18 true true")
-    XCTAssertEqual(receiver.received[2], "perNoteManagement 19 false false")
-    XCTAssertEqual(receiver.received[3], "perNoteManagement 20 false true")
+    XCTAssertEqual(receiver.received[0], "perNoteManagement 17 true false ch 0")
+    XCTAssertEqual(receiver.received[1], "perNoteManagement 18 true true ch 0")
+    XCTAssertEqual(receiver.received[2], "perNoteManagement 19 false false ch 0")
+    XCTAssertEqual(receiver.received[3], "perNoteManagement 20 false true ch 0")
   }
 
   func testParserWithoutReceiver() {
@@ -249,6 +249,157 @@ class MIDI2ParserTests: MIDITestCase {
       parser.parse(source: 456, words: pointer.words())
     }
     XCTAssertTrue(receiver.received.isEmpty)
+  }
+
+  func testWordCountForAllMessageTypes() {
+    let expected = [1, 1, 1, 2, 2, 4, 1, 1, 2, 2, 2, 3, 3, 4, 3, 4]
+    for (messageType, count) in expected.enumerated() {
+      XCTAssertEqual(MIDI2Parser.UniversalMessageType.wordCount(forMessageType: UInt8(messageType)), count,
+                     "MT \(messageType)")
+    }
+  }
+
+  func testParserSkipsReservedAndUnsupportedMessageTypes() {
+    // Each unsupported message is followed by a MIDI 1 note on; all of the note ons must be delivered.
+    let noteOn = UInt32(0x20_90_3C_40)
+    packetBuilder.append(UInt32(0x60_00_00_00))
+    packetBuilder.append(noteOn)
+    packetBuilder.append(UInt32(0x80_00_00_00), UInt32(0x00))
+    packetBuilder.append(noteOn)
+    packetBuilder.append(UInt32(0xB0_00_00_00), UInt32(0x00), UInt32(0x00))
+    packetBuilder.append(noteOn)
+    packetBuilder.append(UInt32(0xD0_00_00_00), UInt32(0x00), UInt32(0x00), UInt32(0x00))
+    packetBuilder.append(noteOn)
+    packetBuilder.append(UInt32(0xE0_00_00_00), UInt32(0x00), UInt32(0x00))
+    packetBuilder.append(noteOn)
+    packetBuilder.append(UInt32(0xF0_00_00_00), UInt32(0x00), UInt32(0x00), UInt32(0x00))
+    packetBuilder.append(noteOn)
+    packetBuilder.withUnsafePointer { pointer in
+      parser.parse(source: 456, words: pointer.words())
+    }
+    XCTAssertEqual(receiver.received, Array(repeating: "noteOn 60 64", count: 6))
+  }
+
+  func testParserHandlesTruncatedMIDI2Message() {
+    packetBuilder.append(UInt32(0x21_81_01_02))
+    // MIDI 2 note on is 64 bits but only one word is present
+    packetBuilder.append(UInt32(0x41_92_03_04))
+    packetBuilder.withUnsafePointer { pointer in
+      parser.parse(source: 456, words: pointer.words())
+    }
+    XCTAssertEqual(receiver.received, ["noteOff 1 2"])
+  }
+
+  func testParserHandlesTruncatedDataMessage() {
+    packetBuilder.append(UInt32(0x21_81_01_02))
+    // 128-bit data message with only 3 words present
+    packetBuilder.append(UInt32(0x50_00_00_00), UInt32(0x00), UInt32(0x00))
+    packetBuilder.withUnsafePointer { pointer in
+      parser.parse(source: 456, words: pointer.words())
+    }
+    XCTAssertEqual(receiver.received, ["noteOff 1 2"])
+  }
+
+  func testProgramChangeBankIs14Bit() {
+    // Bank valid: program 5, bank MSB 1, bank LSB 2 => bank 130
+    packetBuilder.append(UInt32(0x40_C3_00_01), UInt32(0x05_00_01_02))
+    // Bank valid: program 0, bank MSB 1, bank LSB 0 => bank 128
+    packetBuilder.append(UInt32(0x40_C3_00_01), UInt32(0x00_00_01_00))
+    // Bank not valid: bank bytes are ignored
+    packetBuilder.append(UInt32(0x40_C3_00_00), UInt32(0x07_00_01_02))
+    packetBuilder.withUnsafePointer { pointer in
+      parser.parse(source: 456, words: pointer.words())
+    }
+    XCTAssertEqual(receiver.received, ["programChange2 5 130", "programChange2 0 128", "programChange2 7 nil"])
+  }
+
+  func testControllerBankAndIndex() {
+    packetBuilder.append(UInt32(0x40_23_01_02), UInt32(0x80_00_00_00))
+    packetBuilder.append(UInt32(0x40_34_7F_00), UInt32(0x00_00_00_01))
+    packetBuilder.append(UInt32(0x40_45_00_7F), UInt32(0xFF_FF_FF_FF))
+    packetBuilder.append(UInt32(0x40_56_03_04), UInt32(0x00_00_00_10))
+    packetBuilder.withUnsafePointer { pointer in
+      parser.parse(source: 456, words: pointer.words())
+    }
+    XCTAssertEqual(receiver.received, [
+      "registeredControllerChange 1 2 2147483648 ch 3",
+      "assignableControllerChange 127 0 1 ch 4",
+      "relativeRegisteredControllerChange 0 127 -1 ch 5",
+      "relativeAssignableControllerChange 3 4 16 ch 6"
+    ])
+  }
+
+  func testPerNoteMessagesReportChannel() {
+    packetBuilder.append(UInt32(0x40_0A_3C_07), UInt32(0x00_00_00_01))
+    packetBuilder.append(UInt32(0x40_1B_3D_08), UInt32(0x00_00_00_02))
+    packetBuilder.append(UInt32(0x40_6C_3E_00), UInt32(0x80_00_00_00))
+    packetBuilder.append(UInt32(0x40_FD_3F_03), UInt32(0x00))
+    packetBuilder.withUnsafePointer { pointer in
+      parser.parse(source: 456, words: pointer.words())
+    }
+    XCTAssertEqual(receiver.received, [
+      "registeredPerNoteControllerChange 60 7 1 ch 10",
+      "assignablePerNoteControllerChange 61 8 2 ch 11",
+      "perNotePitchBendChange 62 2147483648 ch 12",
+      "perNoteManagement 63 true true ch 13"
+    ])
+  }
+
+  func testChannelFilterAppliesToPerNotePitchBend() {
+    midi.channelFilter = 2
+    packetBuilder.append(UInt32(0x40_61_3C_00), UInt32(0x80_00_00_00))
+    packetBuilder.append(UInt32(0x40_62_3C_00), UInt32(0x80_00_00_01))
+    packetBuilder.withUnsafePointer { pointer in
+      parser.parse(source: 456, words: pointer.words())
+    }
+    XCTAssertEqual(receiver.received, ["perNotePitchBendChange 60 2147483649 ch 2"])
+  }
+
+  func testGroupIsReported() {
+    packetBuilder.append(UInt32(0x23_90_3C_40))                         // MIDI 1 note on, group 3
+    packetBuilder.append(UInt32(0x45_90_3C_00), UInt32(0x80_00_00_00))  // MIDI 2 note on, group 5
+    packetBuilder.append(UInt32(0x17_F8_00_00))                         // timing clock, group 7
+    packetBuilder.append(UInt32(0x4F_C0_00_00), UInt32(0x01_00_00_00))  // MIDI 2 program change, group 15
+    packetBuilder.withUnsafePointer { pointer in
+      parser.parse(source: 456, words: pointer.words())
+    }
+    XCTAssertEqual(receiver.received, ["noteOn 60 64", "noteOn2 60 32768 0 0", "timingClock", "programChange2 1 nil"])
+    XCTAssertEqual(receiver.receivedGroups, [3, 5, 7, 15])
+  }
+
+  func testGroupFilterAppliesToSystemMessages() {
+    midi.groupFilter = 2
+    packetBuilder.append(UInt32(0x11_F8_00_00))
+    packetBuilder.append(UInt32(0x12_F8_00_00))
+    packetBuilder.append(UInt32(0x13_FA_00_00))
+    packetBuilder.append(UInt32(0x12_F2_03_04))
+    packetBuilder.withUnsafePointer { pointer in
+      parser.parse(source: 456, words: pointer.words())
+    }
+    XCTAssertEqual(receiver.received, ["timingClock", "songPositionPointer 515"])
+    XCTAssertEqual(receiver.receivedGroups, [2, 2])
+  }
+
+  func testSystemMessagesIgnoreChannelFilter() {
+    midi.channelFilter = 5
+    packetBuilder.append(UInt32(0x10_F8_00_00))
+    packetBuilder.append(UInt32(0x20_93_3C_40))
+    packetBuilder.withUnsafePointer { pointer in
+      parser.parse(source: 456, words: pointer.words())
+    }
+    XCTAssertEqual(receiver.received, ["timingClock"])
+  }
+
+  func testSystemMessagesDoNotUpdateEndpointInfo() {
+    let source: MIDIUniqueID = 789
+    packetBuilder.append(UInt32(0x21_93_3C_40))   // group 1, channel 3
+    packetBuilder.append(UInt32(0x14_F8_00_00))   // timing clock on group 4 -- low nibble of status is 8
+    packetBuilder.withUnsafePointer { pointer in
+      parser.parse(source: source, words: pointer.words())
+    }
+    XCTAssertEqual(receiver.received, ["noteOn 60 64", "timingClock"])
+    XCTAssertEqual(midi.groups[source], 1)
+    XCTAssertEqual(midi.channels[source], 3)
   }
 
   final class DummyReceiver: MorkAndMIDI.ReceiverWithDefaults {}

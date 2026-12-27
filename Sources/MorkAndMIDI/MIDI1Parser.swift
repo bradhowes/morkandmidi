@@ -1,6 +1,7 @@
 // Copyright © 2021-2026 Brad Howes. All rights reserved.
 
 import CoreMIDI
+import os
 
 /// Legacy parser for MIDI 1.0 messages.
 final class MIDI1Parser: Sendable {
@@ -8,22 +9,28 @@ final class MIDI1Parser: Sendable {
   private let allChannels: Int  = -1
   private let midi: MIDI
 
+  /// True while inside a SysEx message that has not yet been terminated. This persists across packets because CoreMIDI
+  /// may split a long SysEx message over multiple packets. There is one parser per connection, and CoreMIDI delivers a
+  /// connection's packets serially, so the lock is never contended -- it exists to satisfy `Sendable`.
+  private let inSysEx = OSAllocatedUnfairLock(initialState: false)
+
+  /// True if the last packet processed ended inside a SysEx message (visible for testing)
+  var isInSysEx: Bool { inSysEx.withLock { $0 } }
+
   init(midi: MIDI) {
     self.midi = midi
   }
 
   /**
-   Extract MIDI messages from the packets and process them
+   Extract MIDI messages from the bytes of a MIDI 1.0 packet and dispatch them to the receiver
 
    - parameter source: the unique ID of the MIDI endpoint that sent the messages
+   - parameter bytes: the bytes of the MIDI packet
    */
   func parse(source: MIDIUniqueID, bytes: MIDIPacket.ByteCollection) {
     let byteCount = bytes.count
-
-    // Uff. In testing with Arturia Minilab mk II, I can sometimes generate packets with zero or really big
-    // sizes of 26624 (0x6800!)
-    if byteCount == 0 || byteCount > 64 {
-      log.error("suspect packet size \(byteCount)")
+    guard byteCount > 0 else {
+      log.error("empty packet")
       return
     }
 
@@ -34,30 +41,111 @@ final class MIDI1Parser: Sendable {
 
 extension MIDI1Parser {
 
+  /**
+   Process the bytes of a packet, dispatching complete messages to the receiver.
+
+   A system exclusive (SysEx) message starts with 0xF0 and its payload continues until EOX (0xF7) or until any other
+   non-real-time status byte, which implicitly terminates it. Processing resumes after the SysEx payload so that
+   messages that follow it in the same packet are not lost. If the packet ends before the SysEx message does, the next
+   packet from the same source continues the SysEx payload.
+
+   Bytes that do not start a known message -- stray data bytes, a stray EOX, and the undefined status bytes 0xF4,
+   0xF5, 0xF9, and 0xFD -- are single bytes and are skipped.
+   */
   private func processBytes(source: MIDIUniqueID, bytes: MIDIPacket.ByteCollection, context: MIDI.ReceiveContext) {
+    var inSysEx = self.inSysEx.withLock { $0 }
+    defer {
+      let state = inSysEx
+      self.inSysEx.withLock { $0 = state }
+    }
+
     var index = bytes.startIndex
+
+    // Continue a SysEx message started in an earlier packet
+    if inSysEx {
+      (index, inSysEx) = processSysEx(source: source, bytes: bytes, index: index, context: context)
+    }
+
     while index < bytes.endIndex {
       let status = bytes[index]
       index += 1
 
-      // We have no way to know how to skip over an unknown command, so just ignore rest of packet
-      guard let command = MsgKind(status) else { return }
-
-      let needed = command.byteCount
-      if acceptsCommand(source: source, status: status, command: command, context: context),
-         let receiver = context.receiver,
-         index + needed <= bytes.endIndex {
-        let channel = command.hasChannel ? UInt8(status & 0x0F) : 0
-        dispatch(source: source, command: command, channel: channel, receiver: receiver, bytes: bytes, index: index)
-        if command == .systemExclusive {
-
-          // Special case SYSEX because ww do not parse it and so we do not know how many bytes it really needs. We
-          // just used 63 in the enum definition.
-          return
-        }
+      guard let command = MsgKind(status) else {
+        log.debug("skipping unexpected byte \(status.hex)")
+        continue
       }
-      index += needed
+
+      if command == .systemExclusive {
+        (index, inSysEx) = processSysEx(source: source, bytes: bytes, index: index, context: context)
+        continue
+      }
+
+      index = process(source: source, command: command, status: status, bytes: bytes, index: index, context: context)
     }
+  }
+
+  /**
+   Process the payload of a SysEx message. Real-time messages found in the payload are dispatched, since MIDI 1.0 allows
+   them to appear anywhere, including inside a SysEx message.
+
+   - parameter source: the unique ID of the MIDI endpoint that sent the message
+   - parameter bytes: the bytes of the MIDI packet
+   - parameter index: the index of the first payload byte to process
+   - parameter context: the receiver and filter settings
+   - returns: the index of the next byte to process after the SysEx payload, and true if the SysEx message continues
+   in the next packet
+   */
+  private func processSysEx(source: MIDIUniqueID, bytes: MIDIPacket.ByteCollection, index: Int,
+                            context: MIDI.ReceiveContext) -> (index: Int, inSysEx: Bool) {
+    let start = index
+    var index = index
+    while index < bytes.endIndex {
+      let byte = bytes[index]
+      if byte < 0x80 {
+        index += 1
+      } else if byte >= 0xF8 {
+        // Real-time message -- dispatch it (skip if undefined) and continue with the SysEx payload
+        if let command = MsgKind(byte) {
+          index = process(source: source, command: command, status: byte, bytes: bytes, index: index + 1,
+                          context: context)
+        } else {
+          index += 1
+        }
+      } else if byte == 0xF7 {
+        log.debug("SysEx - \(index - start) bytes, terminated by EOX")
+        return (index + 1, false)
+      } else {
+        // Any other status byte terminates the SysEx message and starts the next one, so do not consume it.
+        log.debug("SysEx - \(index - start) bytes, terminated by status \(byte.hex)")
+        return (index, false)
+      }
+    }
+
+    log.debug("SysEx - \(index - start) bytes, continues in next packet")
+    return (index, true)
+  }
+
+  /**
+   Dispatch a fixed-length message if it is accepted by the filters and is complete.
+
+   - parameter source: the unique ID of the MIDI endpoint that sent the message
+   - parameter command: the message kind
+   - parameter status: the status byte of the message
+   - parameter bytes: the bytes of the MIDI packet
+   - parameter index: the index of the first data byte of the message
+   - parameter context: the receiver and filter settings
+   - returns: the index of the byte following the message
+   */
+  private func process(source: MIDIUniqueID, command: MsgKind, status: UInt8, bytes: MIDIPacket.ByteCollection,
+                       index: Int, context: MIDI.ReceiveContext) -> Int {
+    let needed = command.byteCount
+    if acceptsCommand(source: source, status: status, command: command, context: context),
+       let receiver = context.receiver,
+       index + needed <= bytes.endIndex {
+      let channel = command.hasChannel ? UInt8(status & 0x0F) : 0
+      dispatch(source: source, command: command, channel: channel, receiver: receiver, bytes: bytes, index: index)
+    }
+    return index + needed
   }
 
   private func acceptsCommand(source: MIDIUniqueID, status: UInt8, command: MIDI1Parser.MsgKind,
@@ -79,31 +167,32 @@ extension MIDI1Parser {
     func word() -> UInt16 { UInt16(byte1()) << 7 + UInt16(byte0()) }
 
     switch command {
-    case .noteOff: receiver.noteOff(source: source, note: byte0(), velocity: byte1(), channel: channel)
-    case .noteOn: receiver.noteOn(source: source, note: byte0(), velocity: byte1(), channel: channel)
+    case .noteOff: receiver.noteOff(source: source, note: byte0(), velocity: byte1(), group: 0, channel: channel)
+    case .noteOn: receiver.noteOn(source: source, note: byte0(), velocity: byte1(), group: 0, channel: channel)
     case .polyphonicKeyPressure: receiver.polyphonicKeyPressure(source: source, note: byte0(), pressure: byte1(),
-                                                                channel: channel)
-    case .controlChange: receiver.controlChange(source: source, controller: byte0(), value: byte1(), channel: channel)
-    case .programChange: receiver.programChange(source: source, program: byte0(), channel: channel)
-    case .channelPressure: receiver.channelPressure(source: source, pressure: byte0(), channel: channel)
-    case .pitchBendChange: receiver.pitchBendChange(source: source, value: word(), channel: channel)
-    case .systemExclusive: break
-    case .timeCodeQuarterFrame: receiver.timeCodeQuarterFrame(source: source, value: byte0())
-    case .songPositionPointer: receiver.songPositionPointer(source: source, value: word())
-    case .songSelect: receiver.songSelect(source: source, value: byte0())
-    case .tuneRequest: receiver.tuneRequest(source: source)
-    case .timingClock: receiver.timingClock(source: source)
-    case .startCurrentSequence: receiver.startCurrentSequence(source: source)
-    case .continueCurrentSequence: receiver.continueCurrentSequence(source: source)
-    case .stopCurrentSequence: receiver.stopCurrentSequence(source: source)
-    case .activeSensing: receiver.activeSensing(source: source)
-    case .reset: receiver.systemReset(source: source)
+                                                                group: 0, channel: channel)
+    case .controlChange: receiver.controlChange(source: source, controller: byte0(), value: byte1(), group: 0,
+                                                channel: channel)
+    case .programChange: receiver.programChange(source: source, program: byte0(), group: 0, channel: channel)
+    case .channelPressure: receiver.channelPressure(source: source, pressure: byte0(), group: 0, channel: channel)
+    case .pitchBendChange: receiver.pitchBendChange(source: source, value: word(), group: 0, channel: channel)
+    case .systemExclusive: break // handled by `processSysEx`
+    case .timeCodeQuarterFrame: receiver.timeCodeQuarterFrame(source: source, value: byte0(), group: 0)
+    case .songPositionPointer: receiver.songPositionPointer(source: source, value: word(), group: 0)
+    case .songSelect: receiver.songSelect(source: source, value: byte0(), group: 0)
+    case .tuneRequest: receiver.tuneRequest(source: source, group: 0)
+    case .timingClock: receiver.timingClock(source: source, group: 0)
+    case .startCurrentSequence: receiver.startCurrentSequence(source: source, group: 0)
+    case .continueCurrentSequence: receiver.continueCurrentSequence(source: source, group: 0)
+    case .stopCurrentSequence: receiver.stopCurrentSequence(source: source, group: 0)
+    case .activeSensing: receiver.activeSensing(source: source, group: 0)
+    case .reset: receiver.systemReset(source: source, group: 0)
     }
   }
 
   // swiftlint:enable cyclomatic_complexity
 
-  /// MIDI commands (v1)
+  /// MIDI 1.0 messages
   private enum MsgKind: UInt8 {
     case noteOff = 0x80
     case noteOn = 0x90
@@ -138,7 +227,8 @@ extension MIDI1Parser {
     /// True if MIDI message has channel
     var hasChannel: Bool { self.rawValue < 0xF0 }
 
-    /// Number of additional bytes needed by a MIDI command. For now, we ignore system exclusive messages
+    /// Number of data bytes that follow the status byte. A SysEx message has a variable-length payload that is handled
+    /// by `processSysEx`.
     var byteCount: Int {
       switch self {
       case .noteOff: return 2
@@ -148,7 +238,7 @@ extension MIDI1Parser {
       case .programChange: return 1
       case .channelPressure: return 1
       case .pitchBendChange: return 2
-      case .systemExclusive: return 63 // NOTE: cannot build a MIDIPacket larger than this.
+      case .systemExclusive: return 0
       case .timeCodeQuarterFrame: return 1
       case .songPositionPointer: return 2
       case .songSelect: return 1
