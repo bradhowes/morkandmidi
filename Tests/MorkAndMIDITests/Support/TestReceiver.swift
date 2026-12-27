@@ -16,6 +16,7 @@ internal final class TestReceiver: Receiver {
   private struct State {
     var messages: [String] = []
     var groups: [UInt8] = []
+    var sysExPayloads: [[UInt8]] = []
   }
 
   private let state = OSAllocatedUnfairLock(initialState: State())
@@ -24,6 +25,8 @@ internal final class TestReceiver: Receiver {
   var received: [String] { state.withLock { $0.messages } }
   /// The group reported with each message received, in order (parallel to `received`)
   var receivedGroups: [UInt8] { state.withLock { $0.groups } }
+  /// The payloads of the SysEx messages received, in order
+  var sysExPayloads: [[UInt8]] { state.withLock { $0.sysExPayloads } }
 
   private func record(_ message: String, group: UInt8) {
     state.withLock {
@@ -124,6 +127,10 @@ internal final class TestReceiver: Receiver {
   }
   func systemReset(source: MIDIUniqueID, group: UInt8) {
     record("systemReset", group: group)
+  }
+  func systemExclusive(source: MIDIUniqueID, data: [UInt8], group: UInt8) {
+    state.withLock { $0.sysExPayloads.append(data) }
+    record("systemExclusive \(data.count)", group: group)
   }
   func registeredPerNoteControllerChange(source: MIDIUniqueID, note: UInt8, controller: UInt8, value: UInt32,
                                          group: UInt8, channel: UInt8) {

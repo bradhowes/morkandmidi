@@ -5,20 +5,61 @@ import os
 
 /// Legacy parser for MIDI 1.0 messages.
 final class MIDI1Parser: Sendable {
+  /// Maximum number of SysEx payload bytes that will be collected. Payloads that are larger are dropped.
+  static let maxSysExSize = 4096
+
   private let noReceiver: Int  = -2
   private let allChannels: Int  = -1
   private let midi: MIDI
 
-  /// True while inside a SysEx message that has not yet been terminated. This persists across packets because CoreMIDI
-  /// may split a long SysEx message over multiple packets. There is one parser per connection, and CoreMIDI delivers a
-  /// connection's packets serially, so the lock is never contended -- it exists to satisfy `Sendable`.
-  private let inSysEx = OSAllocatedUnfairLock(initialState: false)
+  /// State of a SysEx message being collected. This persists across packets because CoreMIDI may split a long SysEx
+  /// message over multiple packets.
+  struct SysExState: Sendable {
+    /// True while inside a SysEx message that has not yet been terminated
+    var active = false
+    /// True if the payload exceeded `maxSysExSize` bytes
+    var overflowed = false
+    /// The payload bytes collected so far (without the 0xF0 and 0xF7 markers)
+    var buffer: [UInt8] = []
+
+    /// Begin collecting a new SysEx payload, reusing the buffer's storage
+    mutating func start() {
+      active = true
+      overflowed = false
+      buffer.removeAll(keepingCapacity: true)
+    }
+
+    /// Add a payload byte. Bytes beyond `maxSysExSize` are dropped and the payload is flagged as overflowed.
+    mutating func append(_ byte: UInt8) {
+      if buffer.count < MIDI1Parser.maxSysExSize {
+        buffer.append(byte)
+      } else {
+        overflowed = true
+      }
+    }
+
+    /// Stop collecting, reusing the buffer's storage for the next SysEx payload
+    mutating func finish() {
+      active = false
+      overflowed = false
+      buffer.removeAll(keepingCapacity: true)
+    }
+  }
+
+  /// SysEx collection state. There is one parser per connection, and CoreMIDI delivers a connection's packets
+  /// serially, so the lock is never contended -- it exists to satisfy `Sendable`. The state is moved out of the lock
+  /// while a packet is processed, so the lock is never held while calling the receiver.
+  private let sysExState: OSAllocatedUnfairLock<SysExState>
 
   /// True if the last packet processed ended inside a SysEx message (visible for testing)
-  var isInSysEx: Bool { inSysEx.withLock { $0 } }
+  var isInSysEx: Bool { sysExState.withLock { $0.active } }
 
   init(midi: MIDI) {
     self.midi = midi
+    // Allocate the SysEx buffer up front so that collecting a payload does not allocate on CoreMIDI's thread.
+    var state = SysExState()
+    state.buffer.reserveCapacity(Self.maxSysExSize)
+    self.sysExState = .init(initialState: state)
   }
 
   /**
@@ -44,26 +85,31 @@ extension MIDI1Parser {
   /**
    Process the bytes of a packet, dispatching complete messages to the receiver.
 
-   A system exclusive (SysEx) message starts with 0xF0 and its payload continues until EOX (0xF7) or until any other
-   non-real-time status byte, which implicitly terminates it. Processing resumes after the SysEx payload so that
-   messages that follow it in the same packet are not lost. If the packet ends before the SysEx message does, the next
-   packet from the same source continues the SysEx payload.
+   A system exclusive (SysEx) message starts with 0xF0 and its payload continues until EOX (0xF7). The payload is
+   collected and sent to the receiver when the EOX is seen. Processing resumes after the EOX so that messages that
+   follow it in the same packet are not lost. If the packet ends before the SysEx message does, the next packet from
+   the same source continues the SysEx payload.
 
    Bytes that do not start a known message -- stray data bytes, a stray EOX, and the undefined status bytes 0xF4,
    0xF5, 0xF9, and 0xFD -- are single bytes and are skipped.
    */
   private func processBytes(source: MIDIUniqueID, bytes: MIDIPacket.ByteCollection, context: MIDI.ReceiveContext) {
-    var inSysEx = self.inSysEx.withLock { $0 }
+    // Move the SysEx state out of the lock (leaving an empty placeholder) so the buffer stays uniquely referenced, and
+    // put it back when done.
+    var sysEx = sysExState.withLock { state in
+      defer { state = SysExState() }
+      return state
+    }
     defer {
-      let state = inSysEx
-      self.inSysEx.withLock { $0 = state }
+      let state = sysEx
+      sysExState.withLock { $0 = state }
     }
 
     var index = bytes.startIndex
 
     // Continue a SysEx message started in an earlier packet
-    if inSysEx {
-      (index, inSysEx) = processSysEx(source: source, bytes: bytes, index: index, context: context)
+    if sysEx.active {
+      index = processSysEx(source: source, bytes: bytes, index: index, context: context, sysEx: &sysEx)
     }
 
     while index < bytes.endIndex {
@@ -76,7 +122,8 @@ extension MIDI1Parser {
       }
 
       if command == .systemExclusive {
-        (index, inSysEx) = processSysEx(source: source, bytes: bytes, index: index, context: context)
+        sysEx.start()
+        index = processSysEx(source: source, bytes: bytes, index: index, context: context, sysEx: &sysEx)
         continue
       }
 
@@ -85,23 +132,27 @@ extension MIDI1Parser {
   }
 
   /**
-   Process the payload of a SysEx message. Real-time messages found in the payload are dispatched, since MIDI 1.0 allows
-   them to appear anywhere, including inside a SysEx message.
+   Process the payload of a SysEx message, collecting the payload bytes. Real-time messages found in the payload are
+   dispatched, since MIDI 1.0 allows them to appear anywhere, including inside a SysEx message.
+
+   When EOX (0xF7) is seen, the collected payload is sent to the receiver unless it exceeded `maxSysExSize` bytes, in
+   which case it is dropped. Any other non-real-time status byte terminates the SysEx message without an EOX; the
+   payload is considered incomplete and is dropped.
 
    - parameter source: the unique ID of the MIDI endpoint that sent the message
    - parameter bytes: the bytes of the MIDI packet
    - parameter index: the index of the first payload byte to process
    - parameter context: the receiver and filter settings
-   - returns: the index of the next byte to process after the SysEx payload, and true if the SysEx message continues
-   in the next packet
+   - parameter sysEx: the SysEx collection state
+   - returns: the index of the next byte to process after the SysEx payload
    */
   private func processSysEx(source: MIDIUniqueID, bytes: MIDIPacket.ByteCollection, index: Int,
-                            context: MIDI.ReceiveContext) -> (index: Int, inSysEx: Bool) {
-    let start = index
+                            context: MIDI.ReceiveContext, sysEx: inout SysExState) -> Int {
     var index = index
     while index < bytes.endIndex {
       let byte = bytes[index]
       if byte < 0x80 {
+        sysEx.append(byte)
         index += 1
       } else if byte >= 0xF8 {
         // Real-time message -- dispatch it (skip if undefined) and continue with the SysEx payload
@@ -112,17 +163,24 @@ extension MIDI1Parser {
           index += 1
         }
       } else if byte == 0xF7 {
-        log.debug("SysEx - \(index - start) bytes, terminated by EOX")
-        return (index + 1, false)
+        if sysEx.overflowed {
+          log.info("dropping SysEx payload larger than \(Self.maxSysExSize) bytes")
+        } else {
+          log.debug("SysEx - \(sysEx.buffer.count) bytes")
+          context.receiver?.systemExclusive(source: source, data: sysEx.buffer, group: 0)
+        }
+        sysEx.finish()
+        return index + 1
       } else {
         // Any other status byte terminates the SysEx message and starts the next one, so do not consume it.
-        log.debug("SysEx - \(index - start) bytes, terminated by status \(byte.hex)")
-        return (index, false)
+        log.info("dropping SysEx payload of \(sysEx.buffer.count) bytes terminated by status \(byte.hex) instead of EOX")
+        sysEx.finish()
+        return index
       }
     }
 
-    log.debug("SysEx - \(index - start) bytes, continues in next packet")
-    return (index, true)
+    log.debug("SysEx - \(sysEx.buffer.count) bytes so far, continues in next packet")
+    return index
   }
 
   /**

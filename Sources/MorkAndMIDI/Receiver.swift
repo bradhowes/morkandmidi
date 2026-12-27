@@ -275,6 +275,18 @@ public protocol Receiver: AnyObject, Sendable {
    */
   func systemReset(source: MIDIUniqueID, group: UInt8)
 
+  /**
+   System exclusive (SysEx) message.
+
+   The `data` array is only copied if the receiver keeps it beyond the call, so implementations that just inspect the
+   bytes do not cause any allocations.
+
+   - parameter source: the unique ID of the MIDI endpoint that sent the message
+   - parameter data: the SysEx payload -- the bytes between the 0xF0 and 0xF7 markers, starting with the manufacturer ID
+   - parameter group: the UMP group (0-15) that carried the message (always 0 for legacy MIDI 1.0 packets)
+   */
+  func systemExclusive(source: MIDIUniqueID, data: [UInt8], group: UInt8)
+
   // MARK: - MIDI v2 only messages
 
   /**
@@ -401,6 +413,7 @@ public extension ReceiverWithDefaults {
   func stopCurrentSequence(source: MIDIUniqueID, group: UInt8) {}
   func activeSensing(source: MIDIUniqueID, group: UInt8) {}
   func systemReset(source: MIDIUniqueID, group: UInt8) {}
+  func systemExclusive(source: MIDIUniqueID, data: [UInt8], group: UInt8) {}
 
   func registeredPerNoteControllerChange(source: MIDIUniqueID, note: UInt8, controller: UInt8, value: UInt32,
                                          group: UInt8, channel: UInt8) {}
