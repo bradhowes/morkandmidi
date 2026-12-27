@@ -7,7 +7,7 @@ test: clean
 
 cov.txt: test
 	set -- $$(find . -name '*.xctest'); \
-    xcrun llvm-cov report $$1/Contents/MacOS/*PackageTests $(LLVM_COV_ARGS) > cov.txt
+	    xcrun llvm-cov report $$1/Contents/MacOS/MorkAndMIDITests $(LLVM_COV_ARGS) > cov.txt
 	@cat cov.txt
 
 percentage.txt: cov.txt

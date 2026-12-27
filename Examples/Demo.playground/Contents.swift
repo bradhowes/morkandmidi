@@ -41,13 +41,14 @@ final class Monitor: MorkAndMIDI.MonitorWithDefaults {
   }
 }
 
-let monitor = Monitor()
+// Playground top-level code runs on the main thread but is not statically main actor-isolated.
+let monitor = MainActor.assumeIsolated { Monitor() }
 midi.monitor = monitor
-midi.start()
+MainActor.assumeIsolated { midi.start() }
 
 let clientName = "Client"
 var client: MIDIClientRef = .init()
-err = MIDIClientCreateWithBlock(clientName as CFString, &client) {
+var err = MIDIClientCreateWithBlock(clientName as CFString, &client) {
   let messageID = $0.pointee.messageID
   if messageID  == .msgSetupChanged {
     print("client \(messageID.tag)")
@@ -57,7 +58,7 @@ client
 
 var virtualOut: MIDIEndpointRef = .init()
 let virtualOutName = "Virtual Out"
-var err = MIDISourceCreateWithProtocol(client, virtualOutName as CFString, ._2_0, &virtualOut)
+err = MIDISourceCreateWithProtocol(client, virtualOutName as CFString, ._2_0, &virtualOut)
 virtualOut
 virtualOut.uniqueId = 998877
 
