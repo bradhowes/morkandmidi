@@ -1,0 +1,67 @@
+// Copyright © 2026 Brad Howes. All rights reserved.
+
+/**
+ A fixed pool of SysEx buffers for collecting SysEx8 (UMP MT 5) payloads.
+
+ SysEx8 messages carry a stream ID, so a source may interleave up to 256 SysEx8 payloads per group. Allocating a buffer
+ for every possible (group, stream ID) pair is not practical, so instead a small number of buffers is allocated up
+ front and each one is assigned to a (group, stream ID) pair for the duration of a payload. If all buffers are in use,
+ a new payload cannot be collected and is dropped.
+ */
+struct SysEx8Pool: Sendable {
+  /// Maximum number of SysEx8 payloads that can be collected at the same time
+  static let size = 8
+
+  /// Identifies a SysEx8 payload
+  struct Key: Equatable, Sendable {
+    let group: UInt8
+    let stream: UInt8
+  }
+
+  /// The payload that each buffer is assigned to, or nil if the buffer is free
+  private(set) var keys: [Key?] = []
+  /// The buffers of the pool
+  var buffers: [SysExBuffer] = []
+
+  /// Create an empty pool with no buffers
+  init() {}
+
+  /// - returns: a new pool with `size` buffers, each with storage for `SysExBuffer.maxSize` bytes
+  static func allocated() -> SysEx8Pool {
+    var pool = SysEx8Pool()
+    pool.keys = .init(repeating: nil, count: size)
+    pool.buffers = (0..<size).map { _ in .allocated() }
+    return pool
+  }
+
+  /**
+   Locate the buffer assigned to a payload
+
+   - parameter key: the payload to look for
+   - returns: the index of the buffer assigned to the payload, or nil if there is none
+   */
+  func slot(for key: Key) -> Int? { keys.firstIndex(of: key) }
+
+  /**
+   Obtain the buffer assigned to a payload, assigning a free buffer if necessary
+
+   - parameter key: the payload to look for
+   - returns: the index of the buffer assigned to the payload, or nil if all buffers are in use by other payloads
+   */
+  mutating func claim(_ key: Key) -> Int? {
+    if let slot = slot(for: key) { return slot }
+    guard let slot = keys.firstIndex(of: nil) else { return nil }
+    keys[slot] = key
+    return slot
+  }
+
+  /**
+   Free a buffer so that it can be used for another payload
+
+   - parameter slot: the index of the buffer to free
+   */
+  mutating func release(_ slot: Int) {
+    keys[slot] = nil
+    buffers[slot].finish()
+  }
+}

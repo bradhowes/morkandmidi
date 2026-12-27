@@ -99,6 +99,17 @@ public struct MIDI2Parser: Sendable {
     case end = 3
   }
 
+  /// Status values of Data 128-bit (MT 5) messages, which carry 8-bit system exclusive (SysEx8) data or a Mixed Data
+  /// Set
+  enum SysEx8Status: UInt8 {
+    case complete = 0
+    case start = 1
+    case `continue` = 2
+    case end = 3
+    case mixedDataSetHeader = 8
+    case mixedDataSetPayload = 9
+  }
+
   private let midi: MIDI
 
   /// SysEx collection state, one per group. There is one parser per connection, and CoreMIDI delivers a connection's
@@ -106,16 +117,29 @@ public struct MIDI2Parser: Sendable {
   /// the lock while a packet is processed, so the lock is never held while calling the receiver.
   private let sysExBuffers: OSAllocatedUnfairLock<[SysExBuffer]>
 
+  /// SysEx8 collection state. Handled the same way as `sysExBuffers`.
+  private let sysEx8Pool: OSAllocatedUnfairLock<SysEx8Pool>
+
   init(midi: MIDI) {
     self.midi = midi
     // Allocate a SysEx buffer for each group up front so that collecting a payload does not allocate on CoreMIDI's
     // thread. UMP allows SysEx messages on different groups to be interleaved.
     self.sysExBuffers = .init(initialState: (0..<16).map { _ in SysExBuffer.allocated() })
+    // Likewise for SysEx8 payloads, but from a fixed pool since there may be up to 256 interleaved payloads per group.
+    self.sysEx8Pool = .init(initialState: .allocated())
   }
 
   /// - returns: true if the last packet processed ended inside a SysEx message for the given group (visible for
   /// testing)
   func isInSysEx(group: Int) -> Bool { sysExBuffers.withLock { $0[group].active } }
+
+  /// - returns: true if the last packet processed ended inside a SysEx8 message for the given group and stream ID
+  /// (visible for testing)
+  func isInSysEx8(group: UInt8, stream: UInt8) -> Bool {
+    sysEx8Pool.withLock { pool in
+      pool.slot(for: .init(group: group, stream: stream)).map { pool.buffers[$0].active } ?? false
+    }
+  }
 }
 
 // swiftlint:disable cyclomatic_complexity
@@ -159,6 +183,14 @@ public extension MIDI2Parser {
       let buffers = sysExBuffers
       self.sysExBuffers.withLock { $0 = buffers }
     }
+    var sysEx8Pool = self.sysEx8Pool.withLock { pool in
+      defer { pool = SysEx8Pool() }
+      return pool
+    }
+    defer {
+      let pool = sysEx8Pool
+      self.sysEx8Pool.withLock { $0 = pool }
+    }
 
     var index = words.startIndex
     while index < words.endIndex {
@@ -201,7 +233,13 @@ public extension MIDI2Parser {
           let word1 = words[words.index(after: index)]
           dispatchMIDI2Message(receiver: receiver, source: source, data1: word0, data2: word1)
         }
-      case .data128bit: log.debug("skipping data128bit messages")
+      case .data128bit:
+        // Like SysEx7 payloads, SysEx8 payloads are collected even without a receiver (or if filtered out).
+        let word1 = words[words.index(index, offsetBy: 1)]
+        let word2 = words[words.index(index, offsetBy: 2)]
+        let word3 = words[words.index(index, offsetBy: 3)]
+        processSysEx8(source: source, words: (word0, word1, word2, word3), pool: &sysEx8Pool,
+                      receiver: acceptsGroup(word0) ? receiver : nil)
       }
     }
   }
@@ -209,6 +247,92 @@ public extension MIDI2Parser {
 
 private extension MIDI2Parser {
   func toMidi1Word(value: UInt32) -> UInt16 { UInt16(value.byte3) << 7 + UInt16(value.byte2) }
+
+  // swiftlint:disable function_body_length
+
+  /**
+   Process a Data 128-bit (MT 5) message. SysEx8 messages carry a stream ID and up to 13 bytes of an 8-bit SysEx
+   payload. As with SysEx7, a payload arrives either in a single "complete" message, or as a "start" message followed by
+   zero or more "continue" messages and an "end" message. Payloads are identified by their group and stream ID, and
+   each is collected in a buffer from a fixed pool. When the payload is complete, it is sent to the receiver unless it
+   is invalid (larger than `SysExBuffer.maxSize` bytes, or containing a message with an invalid byte count), in which
+   case it is dropped. A payload that starts when all buffers of the pool are in use is dropped.
+
+   Mixed Data Set messages are not supported and are skipped.
+
+   - parameter source: the unique ID of the MIDI endpoint that sent the message
+   - parameter words: the four words of the message
+   - parameter pool: the pool of SysEx8 buffers
+   - parameter receiver: the receiver to deliver a complete payload to, or nil if there is none or the group is
+   filtered out
+   */
+  func processSysEx8(source: MIDIUniqueID, words: (UInt32, UInt32, UInt32, UInt32), pool: inout SysEx8Pool,
+                     receiver: Receiver?) {
+    let group = words.0.byte0.lowNibble
+    // The byte count includes the stream ID
+    let byteCount = Int(words.0.byte1.lowNibble)
+    let stream = words.0.byte2
+    let key = SysEx8Pool.Key(group: group, stream: stream)
+
+    guard let status = SysEx8Status(rawValue: words.0.byte1.highNibble) else {
+      log.error("invalid SysEx8 status - \(words.0)")
+      return
+    }
+
+    let slot: Int
+    switch status {
+    case .mixedDataSetHeader, .mixedDataSetPayload:
+      log.debug("skipping Mixed Data Set message")
+      return
+    case .complete, .start:
+      guard let claimed = pool.claim(key) else {
+        log.info("dropping SysEx8 payload on group \(group) stream \(stream) -- all \(SysEx8Pool.size) buffers in use")
+        return
+      }
+      if pool.buffers[claimed].active {
+        log.info("dropping SysEx8 payload of \(pool.buffers[claimed].bytes.count) bytes on group \(group) stream " +
+                 "\(stream) that was not ended")
+      }
+      pool.buffers[claimed].start()
+      slot = claimed
+    case .continue, .end:
+      guard let found = pool.slot(for: key) else {
+        log.info("ignoring SysEx8 \(status == .end ? "end" : "continue") on group \(group) stream \(stream) " +
+                 "without a start")
+        return
+      }
+      slot = found
+    }
+
+    if byteCount < 1 || byteCount > 14 {
+      log.error("invalid SysEx8 byte count \(byteCount) on group \(group) stream \(stream)")
+      pool.buffers[slot].markInvalid()
+    } else {
+      // Payload bytes are byte 3 of the first word followed by bytes 0-3 of the remaining words.
+      for offset in 0..<(byteCount - 1) {
+        let byte: UInt8
+        switch offset {
+        case 0: byte = words.0.byte3
+        case 1...4: byte = UInt8(truncatingIfNeeded: words.1 >> (8 * (4 - offset)))
+        case 5...8: byte = UInt8(truncatingIfNeeded: words.2 >> (8 * (8 - offset)))
+        default: byte = UInt8(truncatingIfNeeded: words.3 >> (8 * (12 - offset)))
+        }
+        pool.buffers[slot].append(byte)
+      }
+    }
+
+    guard status == .complete || status == .end else { return }
+
+    if pool.buffers[slot].invalid {
+      log.info("dropping invalid SysEx8 payload on group \(group) stream \(stream)")
+    } else {
+      log.debug("SysEx8 - \(pool.buffers[slot].bytes.count) bytes on group \(group) stream \(stream)")
+      receiver?.systemExclusive8(source: source, data: pool.buffers[slot].bytes, streamId: stream, group: group)
+    }
+    pool.release(slot)
+  }
+
+  // swiftlint:enable function_body_length
 
   /**
    Process a Data 64-bit (MT 3) message that carries up to 6 bytes of a 7-bit SysEx payload. A payload arrives either in

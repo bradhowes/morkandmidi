@@ -289,6 +289,20 @@ public protocol Receiver: AnyObject, Sendable {
    */
   func systemExclusive(source: MIDIUniqueID, data: [UInt8], group: UInt8)
 
+  /**
+   8-bit system exclusive (SysEx8) message. (MIDI v2)
+
+   SysEx8 payloads carry 8-bit data bytes and a stream ID, which lets a source interleave multiple SysEx8 payloads on
+   the same group. As with `systemExclusive`, the `data` array is only copied if the receiver keeps it beyond the call.
+
+   - parameter source: the unique ID of the MIDI endpoint that sent the message
+   - parameter data: the SysEx8 payload -- the data bytes of the SysEx8 (MT 5) messages that make up the payload,
+   starting with the manufacturer ID
+   - parameter streamId: the stream ID (0-255) of the payload
+   - parameter group: the UMP group (0-15) that carried the message
+   */
+  func systemExclusive8(source: MIDIUniqueID, data: [UInt8], streamId: UInt8, group: UInt8)
+
   // MARK: - MIDI v2 only messages
 
   /**
@@ -416,6 +430,7 @@ public extension ReceiverWithDefaults {
   func activeSensing(source: MIDIUniqueID, group: UInt8) {}
   func systemReset(source: MIDIUniqueID, group: UInt8) {}
   func systemExclusive(source: MIDIUniqueID, data: [UInt8], group: UInt8) {}
+  func systemExclusive8(source: MIDIUniqueID, data: [UInt8], streamId: UInt8, group: UInt8) {}
 
   func registeredPerNoteControllerChange(source: MIDIUniqueID, note: UInt8, controller: UInt8, value: UInt32,
                                          group: UInt8, channel: UInt8) {}

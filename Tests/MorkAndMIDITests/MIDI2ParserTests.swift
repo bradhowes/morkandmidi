@@ -562,6 +562,216 @@ class MIDI2ParserTests: MIDITestCase {
     XCTAssertNil(midi.channels[source])
   }
 
+  // MARK: - SysEx8 (MT 5)
+
+  /// Encode one SysEx8 message. The byte count in the message includes the stream ID.
+  func sysEx8(group: UInt8 = 0, stream: UInt8 = 0, status: UInt8, count: UInt8? = nil, _ bytes: [UInt8]) -> [UInt32] {
+    let padded = bytes + [UInt8](repeating: 0, count: 13 - bytes.count)
+    let numBytes = count ?? UInt8(bytes.count + 1)
+    func word(_ offset: Int) -> UInt32 {
+      UInt32(padded[offset]) << 24 | UInt32(padded[offset + 1]) << 16 | UInt32(padded[offset + 2]) << 8 |
+        UInt32(padded[offset + 3])
+    }
+    let word0 = UInt32(0x50 | group) << 24 | UInt32(status << 4 | numBytes) << 16 | UInt32(stream) << 8 |
+      UInt32(padded[0])
+    return [word0, word(1), word(5), word(9)]
+  }
+
+  /// Encode a SysEx8 payload as a sequence of SysEx8 messages
+  func sysEx8(group: UInt8 = 0, stream: UInt8 = 0, payload: [UInt8]) -> [UInt32] {
+    let chunks = stride(from: 0, to: max(payload.count, 1), by: 13).map {
+      Array(payload[$0..<min($0 + 13, payload.count)])
+    }
+    if chunks.count == 1 {
+      return sysEx8(group: group, stream: stream, status: 0, chunks[0])
+    }
+    return chunks.enumerated().flatMap { index, chunk in
+      sysEx8(group: group, stream: stream, status: index == 0 ? 1 : (index == chunks.count - 1 ? 3 : 2), chunk)
+    }
+  }
+
+  func testSysEx8CompleteMessage() {
+    send(sysEx8(stream: 7, status: 0, [0x7E, 0x7F, 0x06, 0x01]))
+    XCTAssertEqual(receiver.received, ["systemExclusive8 4 stream 7"])
+    XCTAssertEqual(receiver.sysEx8Payloads, [[0x7E, 0x7F, 0x06, 0x01]])
+    XCTAssertEqual(receiver.receivedGroups, [0])
+    XCTAssertFalse(parser.isInSysEx8(group: 0, stream: 7))
+  }
+
+  func testSysEx8CompleteMessageSizes() {
+    let full = Array(UInt8(1)...UInt8(13))
+    send(sysEx8(status: 0, []) + sysEx8(status: 0, [0x42]) + sysEx8(status: 0, full))
+    XCTAssertEqual(receiver.sysEx8Payloads, [[], [0x42], full])
+  }
+
+  func testSysEx8PassesEightBitData() {
+    let payload: [UInt8] = [0x00, 0x7F, 0x80, 0xAA, 0xFF, 0xF7, 0xF0]
+    send(sysEx8(payload: payload))
+    XCTAssertEqual(receiver.sysEx8Payloads, [payload])
+  }
+
+  func testSysEx8StartContinueEnd() {
+    send(sysEx8(status: 1, Array(1...13)) + sysEx8(status: 2, Array(14...26)) + sysEx8(status: 3, [27, 28]))
+    XCTAssertEqual(receiver.sysEx8Payloads, [Array(1...28)])
+  }
+
+  func testSysEx8SpanningPackets() {
+    send(sysEx8(stream: 3, status: 1, [1, 2]))
+    XCTAssertTrue(parser.isInSysEx8(group: 0, stream: 3))
+    send(sysEx8(stream: 3, status: 2, [3]))
+    XCTAssertTrue(parser.isInSysEx8(group: 0, stream: 3))
+    send(sysEx8(stream: 3, status: 3, [4]))
+    XCTAssertFalse(parser.isInSysEx8(group: 0, stream: 3))
+    XCTAssertEqual(receiver.sysEx8Payloads, [[1, 2, 3, 4]])
+  }
+
+  func testSysEx8InterleavedStreams() {
+    send(sysEx8(stream: 1, status: 1, [1]) +
+         sysEx8(stream: 2, status: 1, [10]) +
+         sysEx8(stream: 1, status: 2, [2]) +
+         sysEx8(stream: 2, status: 3, [20]) +
+         sysEx8(stream: 1, status: 3, [3]))
+    XCTAssertEqual(receiver.received, ["systemExclusive8 2 stream 2", "systemExclusive8 3 stream 1"])
+    XCTAssertEqual(receiver.sysEx8Payloads, [[10, 20], [1, 2, 3]])
+  }
+
+  func testSysEx8SameStreamOnDifferentGroups() {
+    send(sysEx8(group: 1, stream: 5, status: 1, [1]) +
+         sysEx8(group: 2, stream: 5, status: 1, [10]) +
+         sysEx8(group: 1, stream: 5, status: 3, [2]) +
+         sysEx8(group: 2, stream: 5, status: 3, [20]))
+    XCTAssertEqual(receiver.sysEx8Payloads, [[1, 2], [10, 20]])
+    XCTAssertEqual(receiver.receivedGroups, [1, 2])
+  }
+
+  func testSysEx7AndSysEx8Interleaved() {
+    send(sysEx7(status: 1, [1, 2]) +
+         sysEx8(status: 1, [10, 20]) +
+         [UInt32(0x20_90_3C_40)] +
+         sysEx7(status: 3, [3]) +
+         sysEx8(status: 3, [30]))
+    XCTAssertEqual(receiver.received, ["noteOn 60 64", "systemExclusive 3", "systemExclusive8 3 stream 0"])
+    XCTAssertEqual(receiver.sysExPayloads, [[1, 2, 3]])
+    XCTAssertEqual(receiver.sysEx8Payloads, [[10, 20, 30]])
+  }
+
+  func testSysEx8ContinueAndEndWithoutStartAreIgnored() {
+    send(sysEx8(status: 2, [1, 2]) + sysEx8(status: 3, [3]))
+    XCTAssertTrue(receiver.received.isEmpty)
+  }
+
+  func testSysEx8StartWhileActiveDropsPrevious() {
+    send(sysEx8(status: 1, [1]) + sysEx8(status: 1, [2]) + sysEx8(status: 3, [3]))
+    XCTAssertEqual(receiver.sysEx8Payloads, [[2, 3]])
+  }
+
+  func testSysEx8CompleteWhileActiveDropsPrevious() {
+    send(sysEx8(status: 1, [1]) + sysEx8(status: 0, [2]))
+    XCTAssertEqual(receiver.sysEx8Payloads, [[2]])
+    XCTAssertFalse(parser.isInSysEx8(group: 0, stream: 0))
+  }
+
+  func testSysEx8InvalidByteCountDropsPayload() {
+    // A count of 0 is invalid since the count includes the stream ID
+    send(sysEx8(status: 0, count: 0, []))
+    // A count of 15 is larger than the 14 bytes available
+    send(sysEx8(status: 1, [1]) + sysEx8(status: 2, count: 15, Array(2...14)) + sysEx8(status: 3, [15]))
+    XCTAssertTrue(receiver.received.isEmpty)
+    // Following payloads are unaffected
+    send(sysEx8(status: 0, [1]))
+    XCTAssertEqual(receiver.sysEx8Payloads, [[1]])
+  }
+
+  func testSysEx8InvalidStatusIsIgnored() {
+    send(sysEx8(status: 4, [1, 2]) + sysEx8(status: 0xF, [3]))
+    XCTAssertTrue(receiver.received.isEmpty)
+  }
+
+  func testSysEx8MixedDataSetIsSkipped() {
+    send(sysEx8(status: 8, Array(1...13)) + sysEx8(status: 9, Array(1...13)) + sysEx8(status: 0, [1]))
+    XCTAssertEqual(receiver.received, ["systemExclusive8 1 stream 0"])
+  }
+
+  func testSysEx8PoolExhaustionDropsNewPayload() {
+    var words = [UInt32]()
+    for stream in 0..<UInt8(SysEx8Pool.size) {
+      words += sysEx8(stream: stream, status: 1, [stream])
+    }
+    // No free buffer for this one, so its start, continue, and end are dropped
+    let extra = UInt8(SysEx8Pool.size)
+    words += sysEx8(stream: extra, status: 1, [1]) + sysEx8(stream: extra, status: 2, [2]) +
+      sysEx8(stream: extra, status: 3, [3])
+    send(words)
+    XCTAssertTrue(receiver.received.isEmpty)
+    XCTAssertFalse(parser.isInSysEx8(group: 0, stream: extra))
+
+    // The streams that started are unaffected
+    words = []
+    for stream in 0..<UInt8(SysEx8Pool.size) {
+      words += sysEx8(stream: stream, status: 3, [100])
+    }
+    send(words)
+    XCTAssertEqual(receiver.sysEx8Payloads, (0..<UInt8(SysEx8Pool.size)).map { [$0, 100] })
+  }
+
+  func testSysEx8FreedBufferIsReused() {
+    var words = [UInt32]()
+    for stream in 0..<UInt8(SysEx8Pool.size) {
+      words += sysEx8(stream: stream, status: 1, [stream])
+    }
+    // End one payload, which frees its buffer for a new stream
+    words += sysEx8(stream: 0, status: 3, [])
+    words += sysEx8(stream: 200, status: 1, [1]) + sysEx8(stream: 200, status: 3, [2])
+    send(words)
+    XCTAssertEqual(receiver.received, ["systemExclusive8 1 stream 0", "systemExclusive8 2 stream 200"])
+    XCTAssertEqual(receiver.sysEx8Payloads, [[0], [1, 2]])
+  }
+
+  func testSysEx8PayloadOfMaximumSizeIsDelivered() {
+    let payload = (0..<SysExBuffer.maxSize).map { UInt8($0 & 0xFF) }
+    send(sysEx8(payload: payload))
+    XCTAssertEqual(receiver.sysEx8Payloads, [payload])
+  }
+
+  func testSysEx8OversizedPayloadIsDropped() {
+    let payload = [UInt8](repeating: 0x99, count: SysExBuffer.maxSize + 1)
+    send(sysEx8(stream: 9, payload: payload) + [UInt32(0x20_90_3C_40)])
+    XCTAssertEqual(receiver.received, ["noteOn 60 64"])
+    XCTAssertFalse(parser.isInSysEx8(group: 0, stream: 9))
+    // The next payload is delivered
+    send(sysEx8(stream: 9, payload: [1, 2]))
+    XCTAssertEqual(receiver.sysEx8Payloads, [[1, 2]])
+  }
+
+  func testSysEx8GroupFilter() {
+    midi.groupFilter = 1
+    send(sysEx8(group: 0, payload: [1]) + sysEx8(group: 1, payload: [2]))
+    XCTAssertEqual(receiver.sysEx8Payloads, [[2]])
+    XCTAssertEqual(receiver.receivedGroups, [1])
+  }
+
+  func testSysEx8IgnoresChannelFilter() {
+    midi.channelFilter = 5
+    send(sysEx8(payload: [1]))
+    XCTAssertEqual(receiver.sysEx8Payloads, [[1]])
+  }
+
+  func testSysEx8StateIsTrackedWithoutReceiver() {
+    midi.receiver = nil
+    send(sysEx8(stream: 4, status: 1, [1, 2]))
+    XCTAssertTrue(parser.isInSysEx8(group: 0, stream: 4))
+    midi.receiver = receiver
+    send(sysEx8(stream: 4, status: 3, [3]))
+    XCTAssertEqual(receiver.sysEx8Payloads, [[1, 2, 3]])
+  }
+
+  func testSysEx8DoesNotUpdateEndpointInfo() {
+    let source: MIDIUniqueID = 792
+    send(sysEx8(group: 4, payload: [1, 2, 3]), source: source)
+    XCTAssertNil(midi.groups[source])
+    XCTAssertNil(midi.channels[source])
+  }
+
   final class DummyReceiver: MorkAndMIDI.ReceiverWithDefaults {}
 
   func testReceiverProtocolDefaultStubs() {

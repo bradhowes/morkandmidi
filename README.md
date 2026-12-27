@@ -61,8 +61,18 @@ Since they are all optional, you only need to implement the commands you want.
 Use `MIDI.channelFilter` and `MIDI.groupFilter` to limit the messages delivered to the receiver (-1, the default,
 accepts everything).
 
-Note that at the moment, SysExc (0xF0) commands are not supported and are silently ignored. I have no need for them,
-but supporting them should not be too difficult a task -- you just need to buffer MIDI packets until it is complete.
+## System Exclusive (SysEx)
+
+SysEx payloads are collected -- even when they span multiple packets -- and delivered once they are complete:
+
+* `Receiver.systemExclusive` receives 7-bit SysEx payloads, from MIDI 1.0 byte streams (`MIDIProto.legacy`) or from
+  UMP SysEx7 (Data 64-bit) messages (`MIDIProto.v1_0` and `MIDIProto.v2_0`). The payload excludes the 0xF0 and 0xF7
+  markers.
+* `Receiver.systemExclusive8` receives 8-bit SysEx8 (UMP Data 128-bit) payloads along with their stream ID.
+
+Payloads are limited to 4096 bytes; larger payloads are dropped, as are payloads that are not terminated properly. Up
+to 8 SysEx8 payloads may be in progress at the same time per connection. UMP Mixed Data Set messages are not
+supported and are ignored.
 
 # Connectivity
 
