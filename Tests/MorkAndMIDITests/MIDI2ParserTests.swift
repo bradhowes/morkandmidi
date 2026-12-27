@@ -402,6 +402,166 @@ class MIDI2ParserTests: MIDITestCase {
     XCTAssertEqual(midi.channels[source], 3)
   }
 
+  // MARK: - SysEx7 (MT 3)
+
+  /// Encode one SysEx7 message
+  func sysEx7(group: UInt8 = 0, status: UInt8, count: UInt8? = nil, _ bytes: [UInt8]) -> [UInt32] {
+    let padded = bytes + [UInt8](repeating: 0, count: 6 - bytes.count)
+    let numBytes = count ?? UInt8(bytes.count)
+    let word0 = UInt32(0x30 | group) << 24 | UInt32(status << 4 | numBytes) << 16 | UInt32(padded[0]) << 8 |
+      UInt32(padded[1])
+    let word1 = UInt32(padded[2]) << 24 | UInt32(padded[3]) << 16 | UInt32(padded[4]) << 8 | UInt32(padded[5])
+    return [word0, word1]
+  }
+
+  /// Encode a SysEx payload as a sequence of SysEx7 messages
+  func sysEx7(group: UInt8 = 0, payload: [UInt8]) -> [UInt32] {
+    let chunks = stride(from: 0, to: max(payload.count, 1), by: 6).map {
+      Array(payload[$0..<min($0 + 6, payload.count)])
+    }
+    if chunks.count == 1 {
+      return sysEx7(group: group, status: 0, chunks[0])
+    }
+    return chunks.enumerated().flatMap { index, chunk in
+      sysEx7(group: group, status: index == 0 ? 1 : (index == chunks.count - 1 ? 3 : 2), chunk)
+    }
+  }
+
+  /// Send words to the parser, using as many packets as necessary (64 words maximum per packet)
+  func send(_ words: [UInt32], source: MIDIUniqueID = 456) {
+    for start in stride(from: 0, to: words.count, by: 64) {
+      let builder = MIDIEventPacket.Builder(maximumNumberMIDIWords: 64)
+      builder.timeStamp = 0
+      for word in words[start..<min(start + 64, words.count)] {
+        builder.append(word)
+      }
+      builder.withUnsafePointer { pointer in
+        parser.parse(source: source, words: pointer.words())
+      }
+    }
+  }
+
+  func testSysEx7CompleteMessage() {
+    send(sysEx7(status: 0, [0x7E, 0x7F, 0x06, 0x01]))
+    XCTAssertEqual(receiver.received, ["systemExclusive 4"])
+    XCTAssertEqual(receiver.sysExPayloads, [[0x7E, 0x7F, 0x06, 0x01]])
+    XCTAssertEqual(receiver.receivedGroups, [0])
+    XCTAssertFalse(parser.isInSysEx(group: 0))
+  }
+
+  func testSysEx7EmptyCompleteMessage() {
+    send(sysEx7(status: 0, []))
+    XCTAssertEqual(receiver.sysExPayloads, [[]])
+  }
+
+  func testSysEx7StartContinueEnd() {
+    send(sysEx7(status: 1, [1, 2, 3, 4, 5, 6]) +
+         sysEx7(status: 2, [7, 8, 9, 10, 11, 12]) +
+         sysEx7(status: 3, [13, 14, 15]))
+    XCTAssertEqual(receiver.sysExPayloads, [Array(1...15)])
+  }
+
+  func testSysEx7SpanningPackets() {
+    send(sysEx7(status: 1, [1, 2, 3, 4, 5, 6]))
+    XCTAssertTrue(parser.isInSysEx(group: 0))
+    send(sysEx7(status: 2, [7, 8]))
+    XCTAssertTrue(parser.isInSysEx(group: 0))
+    send(sysEx7(status: 3, [9]))
+    XCTAssertFalse(parser.isInSysEx(group: 0))
+    XCTAssertEqual(receiver.sysExPayloads, [Array(1...9)])
+  }
+
+  func testSysEx7WithOtherMessagesInterleaved() {
+    send(sysEx7(status: 1, [1, 2]) + [UInt32(0x20_90_3C_40), UInt32(0x10_F8_00_00)] + sysEx7(status: 3, [3]))
+    XCTAssertEqual(receiver.received, ["noteOn 60 64", "timingClock", "systemExclusive 3"])
+    XCTAssertEqual(receiver.sysExPayloads, [[1, 2, 3]])
+  }
+
+  func testSysEx7GroupsAreIndependent() {
+    send(sysEx7(group: 1, status: 1, [1, 2]) +
+         sysEx7(group: 2, status: 1, [10, 20]) +
+         sysEx7(group: 1, status: 3, [3]) +
+         sysEx7(group: 2, status: 3, [30]))
+    XCTAssertEqual(receiver.sysExPayloads, [[1, 2, 3], [10, 20, 30]])
+    XCTAssertEqual(receiver.receivedGroups, [1, 2])
+  }
+
+  func testSysEx7ContinueAndEndWithoutStartAreIgnored() {
+    send(sysEx7(status: 2, [1, 2]) + sysEx7(status: 3, [3]))
+    XCTAssertTrue(receiver.received.isEmpty)
+    XCTAssertFalse(parser.isInSysEx(group: 0))
+  }
+
+  func testSysEx7StartWhileActiveDropsPrevious() {
+    send(sysEx7(status: 1, [1]) + sysEx7(status: 1, [2]) + sysEx7(status: 3, [3]))
+    XCTAssertEqual(receiver.sysExPayloads, [[2, 3]])
+  }
+
+  func testSysEx7CompleteWhileActiveDropsPrevious() {
+    send(sysEx7(status: 1, [1]) + sysEx7(status: 0, [2]))
+    XCTAssertEqual(receiver.sysExPayloads, [[2]])
+    XCTAssertFalse(parser.isInSysEx(group: 0))
+  }
+
+  func testSysEx7InvalidByteCountDropsPayload() {
+    send(sysEx7(status: 1, [1, 2]) + sysEx7(status: 2, count: 7, [3, 4, 5, 6, 7, 8]) + sysEx7(status: 3, [9]))
+    send(sysEx7(status: 0, count: 15, [1, 2, 3, 4, 5, 6]))
+    XCTAssertTrue(receiver.received.isEmpty)
+    // Following payloads are unaffected
+    send(sysEx7(status: 0, [1]))
+    XCTAssertEqual(receiver.sysExPayloads, [[1]])
+  }
+
+  func testSysEx7InvalidStatusIsIgnored() {
+    send(sysEx7(status: 4, [1, 2]))
+    XCTAssertTrue(receiver.received.isEmpty)
+  }
+
+  func testSysEx7PayloadOfMaximumSizeIsDelivered() {
+    let payload = (0..<SysExBuffer.maxSize).map { UInt8($0 & 0x7F) }
+    send(sysEx7(payload: payload))
+    XCTAssertEqual(receiver.sysExPayloads, [payload])
+  }
+
+  func testSysEx7OversizedPayloadIsDropped() {
+    let payload = [UInt8](repeating: 0x11, count: SysExBuffer.maxSize + 1)
+    send(sysEx7(payload: payload) + [UInt32(0x20_90_3C_40)])
+    XCTAssertEqual(receiver.received, ["noteOn 60 64"])
+    XCTAssertFalse(parser.isInSysEx(group: 0))
+    // The next payload is delivered
+    send(sysEx7(payload: [1, 2]))
+    XCTAssertEqual(receiver.sysExPayloads, [[1, 2]])
+  }
+
+  func testSysEx7GroupFilter() {
+    midi.groupFilter = 1
+    send(sysEx7(group: 0, payload: [1]) + sysEx7(group: 1, payload: [2]))
+    XCTAssertEqual(receiver.sysExPayloads, [[2]])
+    XCTAssertEqual(receiver.receivedGroups, [1])
+  }
+
+  func testSysEx7IgnoresChannelFilter() {
+    midi.channelFilter = 5
+    send(sysEx7(payload: [1]))
+    XCTAssertEqual(receiver.sysExPayloads, [[1]])
+  }
+
+  func testSysEx7StateIsTrackedWithoutReceiver() {
+    midi.receiver = nil
+    send(sysEx7(status: 1, [1, 2]))
+    XCTAssertTrue(parser.isInSysEx(group: 0))
+    midi.receiver = receiver
+    send(sysEx7(status: 3, [3]))
+    XCTAssertEqual(receiver.sysExPayloads, [[1, 2, 3]])
+  }
+
+  func testSysEx7DoesNotUpdateEndpointInfo() {
+    let source: MIDIUniqueID = 791
+    send(sysEx7(group: 4, payload: [1, 2, 3]), source: source)
+    XCTAssertNil(midi.groups[source])
+    XCTAssertNil(midi.channels[source])
+  }
+
   final class DummyReceiver: MorkAndMIDI.ReceiverWithDefaults {}
 
   func testReceiverProtocolDefaultStubs() {

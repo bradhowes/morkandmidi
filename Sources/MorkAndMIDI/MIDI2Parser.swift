@@ -1,6 +1,7 @@
 // Copyright © 2023-2026 Brad Howes. All rights reserved.
 
 import CoreMIDI
+import os
 
 /**
  Parser of Universal MIDI Packet (v2 of MIDI spec)
@@ -90,11 +91,31 @@ public struct MIDI2Parser: Sendable {
     static func from(word: UInt32) -> SystemCommonAndRealTimeMessage? { .init(rawValue: word.byte1) }
   }
 
+  /// Status values of Data 64-bit (MT 3) messages, which carry 7-bit system exclusive (SysEx7) data
+  enum SysEx7Status: UInt8 {
+    case complete = 0
+    case start = 1
+    case `continue` = 2
+    case end = 3
+  }
+
   private let midi: MIDI
+
+  /// SysEx collection state, one per group. There is one parser per connection, and CoreMIDI delivers a connection's
+  /// packets serially, so the lock is never contended -- it exists to satisfy `Sendable`. The buffers are moved out of
+  /// the lock while a packet is processed, so the lock is never held while calling the receiver.
+  private let sysExBuffers: OSAllocatedUnfairLock<[SysExBuffer]>
 
   init(midi: MIDI) {
     self.midi = midi
+    // Allocate a SysEx buffer for each group up front so that collecting a payload does not allocate on CoreMIDI's
+    // thread. UMP allows SysEx messages on different groups to be interleaved.
+    self.sysExBuffers = .init(initialState: (0..<16).map { _ in SysExBuffer.allocated() })
   }
+
+  /// - returns: true if the last packet processed ended inside a SysEx message for the given group (visible for
+  /// testing)
+  func isInSysEx(group: Int) -> Bool { sysExBuffers.withLock { $0[group].active } }
 }
 
 // swiftlint:disable cyclomatic_complexity
@@ -128,6 +149,17 @@ public extension MIDI2Parser {
               (receiverChannel == allChannelGroupFilter || receiverChannel == messageChannel)) ? receiver : nil
     }
 
+    // Move the SysEx buffers out of the lock (leaving an empty placeholder) so they stay uniquely referenced, and put
+    // them back when done.
+    var sysExBuffers = self.sysExBuffers.withLock { buffers in
+      defer { buffers = [] }
+      return buffers
+    }
+    defer {
+      let buffers = sysExBuffers
+      self.sysExBuffers.withLock { $0 = buffers }
+    }
+
     var index = words.startIndex
     while index < words.endIndex {
       let word0 = words[index]
@@ -157,7 +189,13 @@ public extension MIDI2Parser {
         if let receiver = acceptsChannelMessage(word0) {
           dispatchMIDI1Message(receiver: receiver, source: source, data: word0)
         }
-      case .data64bit: log.debug("skipping data64bit messages")
+      case .data64bit:
+        // SysEx payloads are collected even without a receiver (or if filtered out) so that the SysEx state stays
+        // consistent if the receiver or filter changes in the middle of a SysEx message.
+        let word1 = words[words.index(after: index)]
+        let group = Int(word0.byte0.lowNibble)
+        processSysEx7(source: source, data1: word0, data2: word1, buffer: &sysExBuffers[group],
+                      receiver: acceptsGroup(word0) ? receiver : nil)
       case .midi2ChannelVoice:
         if let receiver = acceptsChannelMessage(word0) {
           let word1 = words[words.index(after: index)]
@@ -171,6 +209,63 @@ public extension MIDI2Parser {
 
 private extension MIDI2Parser {
   func toMidi1Word(value: UInt32) -> UInt16 { UInt16(value.byte3) << 7 + UInt16(value.byte2) }
+
+  /**
+   Process a Data 64-bit (MT 3) message that carries up to 6 bytes of a 7-bit SysEx payload. A payload arrives either in
+   a single "complete" message, or as a "start" message followed by zero or more "continue" messages and an "end"
+   message. When the payload is complete, it is sent to the receiver unless it is invalid (larger than
+   `SysExBuffer.maxSize` bytes, or containing a message with an invalid byte count), in which case it is dropped.
+
+   - parameter source: the unique ID of the MIDI endpoint that sent the message
+   - parameter data1: the first word of the message
+   - parameter data2: the second word of the message
+   - parameter buffer: the SysEx buffer for the message's group
+   - parameter receiver: the receiver to deliver a complete payload to, or nil if there is none or the group is
+   filtered out
+   */
+  func processSysEx7(source: MIDIUniqueID, data1: UInt32, data2: UInt32, buffer: inout SysExBuffer,
+                     receiver: Receiver?) {
+    let group = data1.byte0.lowNibble
+    let byteCount = Int(data1.byte1.lowNibble)
+    guard let status = SysEx7Status(rawValue: data1.byte1.highNibble) else {
+      log.error("invalid SysEx7 status - \(data1)")
+      return
+    }
+
+    switch status {
+    case .complete, .start:
+      if buffer.active {
+        log.info("dropping SysEx payload of \(buffer.bytes.count) bytes on group \(group) that was not ended")
+      }
+      buffer.start()
+    case .continue, .end:
+      guard buffer.active else {
+        log.info("ignoring SysEx7 \(status == .end ? "end" : "continue") on group \(group) without a start")
+        return
+      }
+    }
+
+    if byteCount > 6 {
+      log.error("invalid SysEx7 byte count \(byteCount) on group \(group)")
+      buffer.markInvalid()
+    } else {
+      // Payload bytes are bytes 2-3 of the first word followed by bytes 0-3 of the second word.
+      for offset in 0..<byteCount {
+        buffer.append(offset < 2 ? (offset == 0 ? data1.byte2 : data1.byte3)
+                                 : UInt8(truncatingIfNeeded: data2 >> (8 * (5 - offset))))
+      }
+    }
+
+    guard status == .complete || status == .end else { return }
+
+    if buffer.invalid {
+      log.info("dropping invalid SysEx payload on group \(group)")
+    } else {
+      log.debug("SysEx - \(buffer.bytes.count) bytes on group \(group)")
+      receiver?.systemExclusive(source: source, data: buffer.bytes, group: group)
+    }
+    buffer.finish()
+  }
 
   func dispatchSystemCommandAndRealTime(receiver: Receiver, source: MIDIUniqueID, data: UInt32) {
     let group = data.byte0.lowNibble

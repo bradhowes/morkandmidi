@@ -282,7 +282,9 @@ public protocol Receiver: AnyObject, Sendable {
    bytes do not cause any allocations.
 
    - parameter source: the unique ID of the MIDI endpoint that sent the message
-   - parameter data: the SysEx payload -- the bytes between the 0xF0 and 0xF7 markers, starting with the manufacturer ID
+   - parameter data: the SysEx payload, starting with the manufacturer ID. For MIDI 1.0 byte streams, these are the
+   bytes between the 0xF0 and 0xF7 markers. For Universal MIDI Packets, these are the data bytes of the SysEx7 (MT 3)
+   messages that make up the payload.
    - parameter group: the UMP group (0-15) that carried the message (always 0 for legacy MIDI 1.0 packets)
    */
   func systemExclusive(source: MIDIUniqueID, data: [UInt8], group: UInt8)
