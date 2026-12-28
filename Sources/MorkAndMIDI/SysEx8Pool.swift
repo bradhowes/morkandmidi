@@ -9,8 +9,6 @@
  a new payload cannot be collected and is dropped.
  */
 struct SysEx8Pool: Sendable {
-  /// Maximum number of SysEx8 payloads that can be collected at the same time
-  static let size = 8
 
   /// Identifies a SysEx8 payload
   struct Key: Equatable, Sendable {
@@ -22,6 +20,8 @@ struct SysEx8Pool: Sendable {
   private(set) var keys: [Key?] = []
   /// The buffers of the pool
   var buffers: [SysExBuffer] = []
+  /// The number of buffers available.
+  var size: Int { buffers.count }
 
   /// Create an empty pool with no buffers
   init() {}
@@ -29,13 +29,14 @@ struct SysEx8Pool: Sendable {
   /**
    Create a pool whose buffers have storage reserved for payloads of the maximum size.
 
+   - parameter poolSize: the maximum number of payload buffers to have available
    - parameter maxSize: the maximum number of payload bytes each buffer will collect
    - returns: a new pool with `size` buffers, each with storage for `maxSize` bytes
    */
-  static func allocated(maxSize: Int) -> SysEx8Pool {
+  static func allocate(poolSize: Int, maxBufferSize: Int) -> SysEx8Pool {
     var pool = SysEx8Pool()
-    pool.keys = .init(repeating: nil, count: size)
-    pool.buffers = (0..<size).map { _ in .allocated(maxSize: maxSize) }
+    pool.keys = .init(repeating: nil, count: poolSize)
+    pool.buffers = (0..<poolSize).map { _ in .allocate(maxSize: maxBufferSize) }
     return pool
   }
 

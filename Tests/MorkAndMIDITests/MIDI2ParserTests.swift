@@ -704,11 +704,11 @@ class MIDI2ParserTests: MIDITestCase {
 
   func testSysEx8PoolExhaustionDropsNewPayload() {
     var words = [UInt32]()
-    for stream in 0..<UInt8(SysEx8Pool.size) {
+    for stream in 0..<UInt8(MIDI.defaultMaxSysEx8PoolSize) {
       words += sysEx8(stream: stream, status: 1, [stream])
     }
     // No free buffer for this one, so its start, continue, and end are dropped
-    let extra = UInt8(SysEx8Pool.size)
+    let extra = UInt8(MIDI.defaultMaxSysEx8PoolSize)
     words += sysEx8(stream: extra, status: 1, [1]) + sysEx8(stream: extra, status: 2, [2]) +
       sysEx8(stream: extra, status: 3, [3])
     send(words)
@@ -717,16 +717,16 @@ class MIDI2ParserTests: MIDITestCase {
 
     // The streams that started are unaffected
     words = []
-    for stream in 0..<UInt8(SysEx8Pool.size) {
+    for stream in 0..<UInt8(MIDI.defaultMaxSysEx8PoolSize) {
       words += sysEx8(stream: stream, status: 3, [100])
     }
     send(words)
-    XCTAssertEqual(receiver.sysEx8Payloads, (0..<UInt8(SysEx8Pool.size)).map { [$0, 100] })
+    XCTAssertEqual(receiver.sysEx8Payloads, (0..<UInt8(MIDI.defaultMaxSysEx8PoolSize)).map { [$0, 100] })
   }
 
   func testSysEx8FreedBufferIsReused() {
     var words = [UInt32]()
-    for stream in 0..<UInt8(SysEx8Pool.size) {
+    for stream in 0..<UInt8(MIDI.defaultMaxSysEx8PoolSize) {
       words += sysEx8(stream: stream, status: 1, [stream])
     }
     // End one payload, which frees its buffer for a new stream

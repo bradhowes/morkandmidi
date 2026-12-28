@@ -17,6 +17,10 @@ import os
  - `status` is an `@Observable` main-actor mirror of the connection state that is suitable for driving UI.
  */
 public final class MIDI: Sendable {
+  /// Default maximum number of SysEx payload bytes that will be collected
+  public static let defaultMaxSysExSize = 4096 * 4 // 16K
+  /// Default maximum numbe of SysEx8 payload buffers that will be available
+  public static let defaultMaxSysEx8PoolSize = 8
   /// The MIDI protocol we are expecting.
   public let midiProto: MIDIProto
   /// The name of the MIDI client
@@ -24,12 +28,11 @@ public final class MIDI: Sendable {
   /// The maximum size in bytes of a SysEx payload. Larger payloads are dropped. Every connection reserves storage for
   /// payloads of this size: one buffer for MIDIProto.legacy, and 24 buffers (16 for SysEx7, 8 for SysEx8) otherwise.
   public let maxSysExSize: Int
-  /// The default value for `maxSysExSize`
-  public static let defaultMaxSysExSize = SysExBuffer.defaultMaxSize
+  /// The maximum number of SysEx payload buffers that will be available for interleaved processing.
+  public let maxSysEx8PoolSize: Int
   /// Observable view of the connection state for use on the main actor (e.g. SwiftUI). It is updated asynchronously
   /// shortly after the state changes.
   public let status: MIDIStatus
-
   /// Snapshot of the last channel found in a MIDI message from each endpoint
   public var channels: [MIDIUniqueID: Int] { state.withLock { $0.channels } }
   /// Snapshot of the last MIDI v2 group found in a MIDI message from each endpoint
@@ -220,13 +223,23 @@ connected: \(connected)
    - parameter midiProto: the Apple MIDI protocol / API to use
    - parameter quarantineDuration: how long to ignore traffic from a newly-connected source
    - parameter maxSysExSize: the maximum size in bytes of a SysEx payload. Larger payloads are dropped. Negative values
-   are treated as zero.
+   are treated as zero which effectively disables receiving any SysEx payloads. Buffer(s) for SysEx payloads are allocated
+   at initialization time in order to keep from allocating memory while processing MIDI messages. For MIDI v1, there is one
+   buffer per connection. For MIDI v2, there are currently 8 buffers available in a pool due the ability of a connection to
+   send payloads with different group IDs.
    */
-  public init(clientName: String, uniqueId: MIDIUniqueID, midiProto: MIDIProto = .v1_0, quarantineDuration: Duration = .zero,
-              maxSysExSize: Int = MIDI.defaultMaxSysExSize) {
+  public init(
+    clientName: String,
+    uniqueId: MIDIUniqueID,
+    midiProto: MIDIProto = .v1_0,
+    quarantineDuration: Duration = .zero,
+    maxSysExSize: Int = MIDI.defaultMaxSysExSize,
+    maxSysEx8PoolSize: Int = MIDI.defaultMaxSysEx8PoolSize
+  ) {
     self.midiProto = midiProto
     self.clientName = clientName
     self.maxSysExSize = max(0, maxSysExSize)
+    self.maxSysEx8PoolSize = max(0, maxSysEx8PoolSize)
     self.status = MIDIStatus()
     self.inputPortName = clientName + " In"
     self.quarantineDuration = quarantineDuration

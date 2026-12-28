@@ -7,8 +7,6 @@
  allocate on CoreMIDI's high-priority receive thread. The storage is reused for each new payload.
  */
 struct SysExBuffer: Sendable {
-  /// Default maximum number of SysEx payload bytes that will be collected
-  static let defaultMaxSize = 4096 * 4 // 16K
 
   /// Maximum number of SysEx payload bytes that will be collected. Payloads that are larger are dropped.
   let maxSize: Int
@@ -35,7 +33,7 @@ struct SysExBuffer: Sendable {
    - parameter maxSize: the maximum number of payload bytes to collect
    - returns: a new buffer with storage for `maxSize` bytes
    */
-  static func allocated(maxSize: Int) -> SysExBuffer {
+  static func allocate(maxSize: Int) -> SysExBuffer {
     var buffer = SysExBuffer(maxSize: maxSize)
     buffer.bytes.reserveCapacity(buffer.maxSize)
     return buffer

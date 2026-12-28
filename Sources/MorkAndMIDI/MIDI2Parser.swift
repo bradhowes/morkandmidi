@@ -125,9 +125,9 @@ public struct MIDI2Parser: Sendable {
     // Allocate a SysEx buffer for each group up front so that collecting a payload does not allocate on CoreMIDI's
     // thread. UMP allows SysEx messages on different groups to be interleaved.
     let maxSize = midi.maxSysExSize
-    self.sysExBuffers = .init(initialState: (0..<16).map { _ in SysExBuffer.allocated(maxSize: maxSize) })
+    self.sysExBuffers = .init(initialState: (0..<16).map { _ in SysExBuffer.allocate(maxSize: maxSize) })
     // Likewise for SysEx8 payloads, but from a fixed pool since there may be up to 256 interleaved payloads per group.
-    self.sysEx8Pool = .init(initialState: .allocated(maxSize: maxSize))
+    self.sysEx8Pool = .init(initialState: .allocate(poolSize: midi.maxSysEx8PoolSize, maxBufferSize: maxSize))
   }
 
   /// - returns: true if the last packet processed ended inside a SysEx message for the given group (visible for
@@ -287,7 +287,7 @@ private extension MIDI2Parser {
       return
     case .complete, .start:
       guard let claimed = pool.claim(key) else {
-        log.info("dropping SysEx8 payload on group \(group) stream \(stream) -- all \(SysEx8Pool.size) buffers in use")
+        log.info("dropping SysEx8 payload on group \(group) stream \(stream) -- all \(pool.size) buffers in use")
         return
       }
       if pool.buffers[claimed].active {

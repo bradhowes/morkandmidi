@@ -20,7 +20,7 @@ final class MIDI1Parser: Sendable {
   init(midi: MIDI) {
     self.midi = midi
     // Allocate the SysEx buffer up front so that collecting a payload does not allocate on CoreMIDI's thread.
-    self.sysExState = .init(initialState: .allocated(maxSize: midi.maxSysExSize))
+    self.sysExState = .init(initialState: .allocate(maxSize: midi.maxSysExSize))
   }
 
   /**
