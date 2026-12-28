@@ -5,10 +5,6 @@ on:
   pull_request:
     branches: [ main ]
 
-env:
-  SNAPSHOT_ARTIFACTS: ${{ github.workspace }}/snapshots
-  TEST_RUNNER_SNAPSHOT_ARTIFACTS: ${{ github.workspace }}/snapshots
-
 jobs:
   build:
     runs-on: xcode-27
@@ -23,6 +19,16 @@ jobs:
       run: ls -l /Applications && sudo xcode-select -s /Applications/Xcode_27.2.app
     - name: Build, test, and code coverage
       run: make
+    - name: Archive build artifacts
+      uses: actions/upload-artifact@v4
+      with:
+        name: build
+        path: ${{ github.workspace }}/.build
+    - name: Archive coverage artifacts
+      uses: actions/upload-artifact@v4
+      with:
+        name: coverage
+        path: ${{ github.workspace }}/coverage
     - name: Create coverage badge
       uses: schneegans/dynamic-badges-action@v1.7.0
       with:

@@ -1,3 +1,4 @@
+# TODO: figure out better way to handle these "magic" locations
 XCTEST = $(PWD)/.build/out/Products/Debug/MorkAndMIDITests.xctest/Contents/MacOS/MorkAndMIDITests
 LLVM_COV_ARGS = -instr-profile .build/debug/codecov/default.profdata -ignore-filename-regex='.build/|Tests/'
 
