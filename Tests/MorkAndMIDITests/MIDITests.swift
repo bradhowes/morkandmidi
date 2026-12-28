@@ -2,177 +2,175 @@
 
 @testable import MorkAndMIDI
 import CoreMIDI
-import XCTest
+import Testing
 
 #if os(macOS)
-class MIDITests: MIDITestCase {
+extension CoreMIDITests {
 
-  override func setUpMIDITest() {
-    super.setUpMIDITest()
-  }
+  struct MIDITests: MIDITestSuite {
 
-  override func tearDownMIDITest() {
-    super.tearDownMIDITest()
-  }
+    let harness: MIDIHarness
 
-  func testWithEmptyName() {
-    midi = MIDI(clientName: "", uniqueId: uniqueId, midiProto: .legacy)
-    XCTAssertTrue(midi.clientName.count == 0)
-  }
-  
-  func testPreStartInitialState() {
-    createMIDIWithoutStarting()
-    XCTAssertTrue(midi.channels.isEmpty)
-    XCTAssertTrue(midi.groups.isEmpty)
-    XCTAssertTrue(midi.activeConnections.isEmpty)
-    XCTAssertTrue(midi.sourceConnections.allSatisfy { !$0.connected })
-    XCTAssertFalse(midi.isRunning)
-    XCTAssertEqual(midi.model, "")
-    XCTAssertEqual(midi.manufacturer, "")
-    XCTAssertTrue(midi.enableNetworkConnections)
-  }
+    init() async {
+      harness = await MIDIHarness()
+    }
 
-  func testPostStartInitialState() {
-    midi.stop()
-    XCTAssertFalse(midi.isRunning)
-    doAndWaitFor(expected: .didCreateInputPort) {
+    @Test func `Empty client name`() {
+      midi = MIDI(clientName: "", uniqueId: uniqueId, midiProto: .legacy)
+      #expect(midi.clientName.count == 0)
+    }
+
+    @Test func `Initial state before start`() {
+      createMIDIWithoutStarting()
+      #expect(midi.channels.isEmpty)
+      #expect(midi.groups.isEmpty)
+      #expect(midi.activeConnections.isEmpty)
+      #expect(midi.sourceConnections.allSatisfy { !$0.connected })
+      #expect(!midi.isRunning)
+      #expect(midi.model == "")
+      #expect(midi.manufacturer == "")
+      #expect(midi.enableNetworkConnections)
+    }
+
+    @Test func `Initial state after start`() async {
+      midi.stop()
+      #expect(!midi.isRunning)
+      await waitFor(.didCreateInputPort) {
+        midi.start()
+      }
+      #expect(midi.channels.isEmpty)
+      #expect(midi.groups.isEmpty)
+      #expect(midi.isRunning)
+    }
+
+    @Test func `Start stop start succeeds`() async {
+      _ = midi.createClient()
+      _ = midi.createInputPort()
+      await waitFor(.didStop) { midi.stop() }
+      await waitFor(.didStart) { midi.start() }
+    }
+
+    @Test func `Creating client once`() {
+      _ = midi.createClient()
+      #expect(midi.isRunning)
+    }
+
+    @Test func `Creating input port once`() {
+      _ = midi.createInputPort()
+      #expect(midi.isRunning)
+    }
+
+    @Test func manufacturerProperty() {
+      midi.manufacturer = "B-Ray Software"
+      #expect(midi.manufacturer == "B-Ray Software")
+      #expect(midi.inputPort.manufacturer == midi.manufacturer)
+    }
+
+    @Test func modelProperty() {
+      midi.model = "SoundFonts"
+      #expect(midi.model == "SoundFonts")
+      #expect(midi.inputPort.model == midi.model)
+    }
+
+    @Test func enableNetworkConnections() {
+      let mns = MIDINetworkSession.default()
+      // As a package, this test has no effect on MIDINetworkSession.
+      midi.enableNetworkConnections = true
+      #expect(mns.connectionPolicy == .noOne)
+      midi.enableNetworkConnections = false
+      #expect(mns.connectionPolicy == .noOne)
+    }
+
+    @Test func `Stop resets state`() async {
+      let outputUniqueId: MIDIUniqueID = 998871
+
+      let outputPort = midi.createOutputPort(uniqueId: outputUniqueId)
+      await waitUntil(timeout: .seconds(10)) { midi.activeConnections.contains(outputUniqueId) }
+
+      #expect(midi.activeConnections.contains(outputUniqueId))
+      #expect(midi.sourceConnections.filter { $0.connected == true && $0.uniqueId == outputUniqueId }.count == 1)
+
+      let packetBuilder = MIDIEventList.Builder(inProtocol: ._2_0,
+                                                wordSize: MemoryLayout<MIDIEventList>.size / MemoryLayout<UInt32>.stride)
+      packetBuilder.append(timestamp: mach_absolute_time(), words: [UInt32(0x21_91_60_7F)])
+      packetBuilder.append(timestamp: mach_absolute_time(), words: [UInt32(0x21_81_60_00)])
+
+      _ = packetBuilder.withUnsafePointer {
+        MIDIReceivedEventList(outputPort, $0)
+      }
+
+      await waitUntil(timeout: .seconds(10)) { !midi.channels.isEmpty }
+
+      #expect(midi.channels != [:])
+      #expect(midi.groups != [:])
+
+      await waitFor(.didStop) {
+        midi.stop()
+      }
+
+      #expect(midi.activeConnections.isEmpty)
+      #expect(midi.sourceConnections.allSatisfy { !$0.connected })
+      #expect(midi.channels.isEmpty)
+      #expect(midi.groups.isEmpty)
+    }
+
+    @Test func `Disconnect when source goes away`() async {
+      await createSource1()
+      await createSource2()
+
+      await waitUntil(timeout: .seconds(10)) { midi.activeConnections.contains(source1.uniqueId) }
+      await waitUntil(timeout: .seconds(10)) { midi.activeConnections.contains(source2.uniqueId) }
+      let connected = midi.sourceConnections.filter { $0.connected }.count
+      #expect(connected >= 2)
+
+      MIDIEndpointDispose(source1)
+      await waitUntil(timeout: .seconds(10)) { !midi.activeConnections.contains(source1.uniqueId) }
+      #expect(midi.sourceConnections.filter { $0.connected }.count == connected - 1)
+      midi.disconnect(from: source1.uniqueId)
+
+      midi.disconnect(from: source2.uniqueId)
+      MIDIEndpointDispose(source2)
+      await waitUntil(timeout: .seconds(10)) { !midi.activeConnections.contains(source2.uniqueId) }
+      #expect(midi.sourceConnections.filter { $0.connected }.count == connected - 2)
+    }
+
+    @Test func `Connect to and disconnect from`() async {
+      await createSource2()
+      let uniqueId = source2.uniqueId
+      await waitUntil(timeout: .seconds(10)) { midi.activeConnections.contains(uniqueId) }
+      midi.disconnect(from: uniqueId)
+      await waitUntil(timeout: .seconds(10)) { !midi.activeConnections.contains(uniqueId) }
+      #expect(midi.connect(to: uniqueId))
+      await waitUntil(timeout: .seconds(10)) { midi.activeConnections.contains(uniqueId) }
+    }
+
+    @Test func `Starting multiple times is OK`() async {
       midi.start()
-    }
-    XCTAssertTrue(midi.channels.isEmpty)
-    XCTAssertTrue(midi.groups.isEmpty)
-    XCTAssertTrue(midi.isRunning)
-  }
-
-  func testStartStopStartSucceeds() {
-    //
-    _ = midi.createClient()
-    _ = midi.createInputPort()
-    doAndWaitFor(expected: .didStop) { self.midi.stop() }
-    doAndWaitFor(expected: .didStart) { self.midi.start() }
-  }
-
-  func testCreatingClientOnce() {
-    _ = midi.createClient()
-    XCTAssertTrue(midi.isRunning)
-  }
-
-  func testCreatingInputPortOnce() {
-    _ = midi.createInputPort()
-    XCTAssertTrue(midi.isRunning)
-  }
-
-  func testManufactureProperty() {
-    midi.manufacturer = "B-Ray Software"
-    XCTAssertEqual(midi.manufacturer, "B-Ray Software")
-    XCTAssertEqual(midi.inputPort.manufacturer, midi.manufacturer)
-  }
-
-  func testModelProperty() {
-    midi.model = "SoundFonts"
-    XCTAssertEqual(midi.model, "SoundFonts")
-    XCTAssertEqual(midi.inputPort.model, midi.model)
-  }
-
-  func testEnableNetworkConnections() {
-    let mns = MIDINetworkSession.default()
-    // As a package, this test has no effect on MIDINetworkSession.
-    midi.enableNetworkConnections = true
-    XCTAssertEqual(mns.connectionPolicy, .noOne)
-    midi.enableNetworkConnections = false
-    XCTAssertEqual(mns.connectionPolicy, .noOne)
-
-  }
-
-  func testStopResetsState() {
-    let outputUniqueId: MIDIUniqueID = 998871
-
-    let outputPort = self.midi.createOutputPort(uniqueId: outputUniqueId)
-    checkUntil(elapsed: 10.0) { midi.activeConnections.contains(outputUniqueId) }
-
-    XCTAssertTrue(midi.activeConnections.contains(outputUniqueId))
-    XCTAssertTrue(midi.sourceConnections.filter { $0.connected == true && $0.uniqueId == outputUniqueId }.count == 1)
-
-    let packetBuilder = MIDIEventList.Builder(inProtocol: ._2_0,
-                                              wordSize: MemoryLayout<MIDIEventList>.size / MemoryLayout<UInt32>.stride)
-    packetBuilder.append(timestamp: mach_absolute_time(), words: [UInt32(0x21_91_60_7F)])
-    packetBuilder.append(timestamp: mach_absolute_time(), words: [UInt32(0x21_81_60_00)])
-
-    _ = packetBuilder.withUnsafePointer {
-      MIDIReceivedEventList(outputPort, $0)
+      midi.start()
+      await createSource2()
+      let uniqueId = source2.uniqueId
+      await waitUntil(timeout: .seconds(10)) { midi.activeConnections.contains(uniqueId) }
     }
 
-    checkUntil(elapsed: 10.0) { !midi.channels.isEmpty }
-
-    XCTAssertNotEqual(midi.channels, [:])
-    XCTAssertNotEqual(midi.groups, [:])
-
-    doAndWaitFor(expected: .didStop) {
-      self.midi.stop()
+    @Test func `Connecting twice fails`() async {
+      midi.start()
+      await createSource2()
+      let uniqueId = source2.uniqueId
+      await waitUntil(timeout: .seconds(10)) { midi.activeConnections.contains(uniqueId) }
+      #expect(!midi.connect(to: uniqueId))
     }
 
-    XCTAssertTrue(midi.activeConnections.isEmpty)
-    XCTAssertTrue(midi.sourceConnections.allSatisfy { !$0.connected })
-    XCTAssertTrue(midi.channels.isEmpty)
-    XCTAssertTrue(midi.groups.isEmpty)
-  }
+    @Test func `Connect ignores unknown unique ID`() {
+      let uniqueId = source2.uniqueId + 12123838
+      #expect(!midi.connect(to: uniqueId))
+    }
 
-  func testDisconnectWhenSourceGoesAway() {
-    createSource1()
-    createSource2()
-
-    checkUntil(elapsed: 10.0) { midi.activeConnections.contains(source1.uniqueId) }
-    checkUntil(elapsed: 10.0) { midi.activeConnections.contains(source2.uniqueId) }
-    let connected = midi.sourceConnections.filter { $0.connected }.count
-    XCTAssertTrue(connected >= 2)
-
-    MIDIEndpointDispose(source1)
-    checkUntil(elapsed: 10.0) { !midi.activeConnections.contains(source1.uniqueId) }
-    XCTAssertTrue(midi.sourceConnections.filter { $0.connected }.count == connected - 1)
-    midi.disconnect(from: source1.uniqueId)
-
-    midi.disconnect(from: source2.uniqueId)
-    MIDIEndpointDispose(source2)
-    checkUntil(elapsed: 10.0) { !midi.activeConnections.contains(source2.uniqueId) }
-    XCTAssertTrue(midi.sourceConnections.filter { $0.connected }.count == connected - 2)
-  }
-
-  func testConnectToDisconnectFrom() {
-    createSource2()
-    let uniqueId = source2.uniqueId
-    checkUntil(elapsed: 10.0) { midi.activeConnections.contains(uniqueId) }
-    midi.disconnect(from: uniqueId)
-    checkUntil(elapsed: 10.0) { !midi.activeConnections.contains(uniqueId) }
-    XCTAssertTrue(midi.connect(to: uniqueId))
-    checkUntil(elapsed: 10.0) { midi.activeConnections.contains(uniqueId) }
-  }
-
-  func testStartMultipleTimesIsOk() {
-    midi.start()
-    midi.start()
-    createSource2()
-    let uniqueId = source2.uniqueId
-    checkUntil(elapsed: 10.0) { midi.activeConnections.contains(uniqueId) }
-  }
-
-  func testConnectionTwiceFails() {
-    midi.start()
-    createSource2()
-    let uniqueId = source2.uniqueId
-    checkUntil(elapsed: 10.0) { midi.activeConnections.contains(uniqueId) }
-    XCTAssertFalse(midi.connect(to: uniqueId))
-  }
-
-  func testConnecToIgnoresUnknownUniqueId() {
-    let uniqueId = source2.uniqueId + 12123838
-    XCTAssertFalse(midi.connect(to: uniqueId))
-  }
-
-  func testDisconnectFromIgnoresUnknownUniqueId() {
-    createSource2()
-    checkUntil(elapsed: 10.0) { midi.activeConnections.contains(source2.uniqueId) }
-    midi.disconnect(from: source2.uniqueId)
-    midi.disconnect(from: source2.uniqueId)
+    @Test func `Disconnect ignores unknown unique ID`() async {
+      await createSource2()
+      await waitUntil(timeout: .seconds(10)) { midi.activeConnections.contains(source2.uniqueId) }
+      midi.disconnect(from: source2.uniqueId)
+      midi.disconnect(from: source2.uniqueId)
+    }
   }
 }
-
 #endif

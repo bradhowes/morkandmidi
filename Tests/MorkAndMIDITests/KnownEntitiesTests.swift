@@ -2,7 +2,7 @@
 
 @testable import MorkAndMIDI
 import CoreMIDI
-import XCTest
+import Testing
 
 // Note on tests: these tests run great on my laptop, but on a CI box at Github, they would sometimes fail, presumably
 // because of latency between the iOS MIDI server that has a view of the MIDI universe and the client (the test). So,
@@ -10,56 +10,60 @@ import XCTest
 //
 // A better way would be to mock out the CoreMIDI API so as to guarantee an environment in which to test the code...
 
-class KnownSourcesTests: MIDITestCase {
+extension CoreMIDITests {
 
-  nonisolated override class var requiresVirtualSources: Bool { true }
+  @Suite(.requiresVirtualSources)
+  struct KnownSourcesTests: MIDITestSuite {
 
-  override func setUpMIDITest() {
-    super.setUpMIDITest()
-    createSource1()
-    createSource2()
-  }
+    let harness: MIDIHarness
 
-  func testIndexing() {
-    let endpoint = KnownSources()[0]
-    XCTAssertNotNil(endpoint)
-  }
-
-  func testIteration() {
-    var seen = 0
-    for _ in KnownSources() {
-      seen += 1
+    init() async {
+      harness = await MIDIHarness()
+      await harness.createSource1()
+      await harness.createSource2()
     }
 
-    XCTAssertTrue(seen > 0)
-  }
+    @Test func indexing() {
+      // Exercises the subscript. It returns a non-optional value, so there is nothing to check for nil.
+      _ = KnownSources()[0]
+    }
 
-  func testUniqueIds() {
-    let uniqueIds = KnownSources.all.uniqueIds
-    XCTAssertTrue(uniqueIds.count > 0)
-  }
+    @Test func iteration() {
+      var seen = 0
+      for _ in KnownSources() {
+        seen += 1
+      }
 
-  func testDisplayNames() {
-    let displayNames = KnownSources.all.displayNames
-    XCTAssertNotNil(displayNames)
-  }
+      #expect(seen > 0)
+    }
 
-  func testMatchByName() {
-    let sources = KnownSources.all
-    let first = sources[0]
-    print(first.uniqueId, first.name)
-    let found = KnownSources.matching(name: sources[sources.count - 1].name)
-    print(found[0].uniqueId, found[0].name)
-    XCTAssertFalse(found.isEmpty)
-    XCTAssertNotEqual(first, found[0])
-  }
+    @Test func uniqueIds() {
+      let uniqueIds = KnownSources.all.uniqueIds
+      #expect(uniqueIds.count > 0)
+    }
 
-  func testMatchByUniqueId() {
-    let sources = KnownSources.all
-    let first = sources[0]
-    print(first.uniqueId, first.name)
-    XCTAssertNotEqual(KnownSources.matching(uniqueId: uniqueId + 1), [])
-    XCTAssertNotEqual(KnownSources.matching(uniqueId: uniqueId + 2), [])
-    XCTAssertEqual(KnownSources.matching(uniqueId: uniqueId + 3), [])
+    @Test func displayNames() {
+      // Exercises `displayNames`. It returns a non-optional value, so there is nothing to check for nil.
+      _ = KnownSources.all.displayNames
+    }
+
+    @Test func `Match by name`() {
+      let sources = KnownSources.all
+      let first = sources[0]
+      print(first.uniqueId, first.name)
+      let found = KnownSources.matching(name: sources[sources.count - 1].name)
+      print(found[0].uniqueId, found[0].name)
+      #expect(!found.isEmpty)
+      #expect(first != found[0])
+    }
+
+    @Test func `Match by unique ID`() {
+      let sources = KnownSources.all
+      let first = sources[0]
+      print(first.uniqueId, first.name)
+      #expect(KnownSources.matching(uniqueId: uniqueId + 1) != [])
+      #expect(KnownSources.matching(uniqueId: uniqueId + 2) != [])
+      #expect(KnownSources.matching(uniqueId: uniqueId + 3) == [])
+    }
   }
 }

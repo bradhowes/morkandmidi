@@ -2,7 +2,6 @@
 import os
 @testable import MorkAndMIDI
 import CoreMIDI
-import XCTest
 
 internal final class TestReceiver: Receiver {
   typealias Fulfiller = @Sendable () -> Void

@@ -2,36 +2,33 @@
 
 @testable import MorkAndMIDI
 import CoreMIDI
-import XCTest
+import Testing
 
-class MIDI1ParserTests: MIDITestCase {
+/// Parser tests feed bytes straight to the parser, so the `MIDI` instance is never started and CoreMIDI is not used.
+/// That lets these tests run in parallel, outside of `CoreMIDITests`.
+struct MIDI1ParserTests {
 
-  var parser: MIDI1Parser!
-  var packetBuilder: MIDIPacket.Builder!
+  let uniqueId: MIDIUniqueID = 987_654
+  let receiver = TestReceiver()
+  var midi: MIDI
+  var parser: MIDI1Parser
   let sourceUniqueId: MIDIUniqueID = 10101
 
-  override func setUpMIDITest() {
-    super.setUpMIDITest()
+  init() {
+    midi = MIDI(clientName: "MIDI1ParserTests", uniqueId: uniqueId, midiProto: .v2_0)
+    midi.receiver = receiver
     parser = .init(midi: midi)
-    packetBuilder = .init(maximumNumberMIDIBytes: 1024)
-    packetBuilder.timeStamp = 0
-  }
-
-  override func tearDownMIDITest() {
-    midi.receiver = nil
-    receiver = nil
-    super.tearDownMIDITest()
   }
 
   /// Send the given bytes as a single MIDIPacket. Each call creates a new packet. A MIDIPacket holds at most
   /// `UInt16.max` bytes -- use `sendSysEx` to send larger SysEx payloads over multiple packets.
   func sendMessage(bytes: [UInt8], channel: Int = -1) {
     guard bytes.count <= Int(UInt16.max) else {
-      XCTFail("MIDIPacket cannot hold \(bytes.count) bytes -- use sendSysEx")
+      Issue.record("MIDIPacket cannot hold \(bytes.count) bytes -- use sendSysEx")
       return
     }
     midi.channelFilter = channel
-    packetBuilder = .init(maximumNumberMIDIBytes: max(1024, bytes.count))
+    let packetBuilder = MIDIPacket.Builder(maximumNumberMIDIBytes: max(1024, bytes.count))
     packetBuilder.timeStamp = 0
     var index = 0;
     while index < bytes.count {
@@ -55,169 +52,169 @@ class MIDI1ParserTests: MIDITestCase {
     }
   }
 
-  func testParserCanParse() {
+  @Test func `Parser can parse`() {
     sendMessage(bytes: [0x91, 64, 32])
-    XCTAssertEqual(receiver.received, ["noteOn 64 32"])
+    #expect(receiver.received == ["noteOn 64 32"])
   }
 
-  func testParserReportsGroupZero() {
+  @Test func `Parser reports group zero`() {
     sendMessage(bytes: [0x91, 64, 32, 0xF8, 0xC2, 5])
-    XCTAssertEqual(receiver.received, ["noteOn 64 32", "timingClock", "programChange 5"])
-    XCTAssertEqual(receiver.receivedGroups, [0, 0, 0])
+    #expect(receiver.received == ["noteOn 64 32", "timingClock", "programChange 5"])
+    #expect(receiver.receivedGroups == [0, 0, 0])
   }
 
-  func testParserFilteringOutOnChannelMismatch() {
+  @Test func `Parser filtering out on channel mismatch`() {
     sendMessage(bytes: [0x91, 64, 32, 0x92, 63, 31], channel: 2)
-    XCTAssertEqual(receiver.received, ["noteOn 63 31"])
+    #expect(receiver.received == ["noteOn 63 31"])
   }
 
-  func testParserReceivingOnChannelMatch() {
+  @Test func `Parser receiving on channel match`() {
     sendMessage(bytes: [0x91, 64, 32], channel: 1)
-    XCTAssertEqual(receiver.received, ["noteOn 64 32"])
+    #expect(receiver.received == ["noteOn 64 32"])
   }
 
-  func testParserSkipsUndefinedStatusBytes() {
+  @Test func `Parser skips undefined status bytes`() {
     sendMessage(bytes: [0xF4, 0x91, 64, 32, 0xF5, 0xF9, 0xFD, 0x81, 64, 0])
-    XCTAssertEqual(receiver.received, ["noteOn 64 32", "noteOff 64 0"])
+    #expect(receiver.received == ["noteOn 64 32", "noteOff 64 0"])
   }
 
-  func testParserSkipsStrayDataBytesAndEOX() {
+  @Test func `Parser skips stray data bytes and EOX`() {
     sendMessage(bytes: [0x01, 0x02, 0x91, 64, 32, 0xF7, 0x81, 64, 0])
-    XCTAssertEqual(receiver.received, ["noteOn 64 32", "noteOff 64 0"])
+    #expect(receiver.received == ["noteOn 64 32", "noteOff 64 0"])
   }
 
-  func testParserSkippingIncompleteMessage() {
+  @Test func `Parser skipping incomplete message`() {
     sendMessage(bytes: [0x91, 64])
-    XCTAssertTrue(receiver.received.isEmpty)
+    #expect(receiver.received.isEmpty)
   }
 
-  func testParserMultipleMessages() {
+  @Test func `Parser multiple messages`() {
     sendMessage(bytes: [0x91, 64, 32, 0x81, 64, 0])
-    XCTAssertEqual(receiver.received, ["noteOn 64 32", "noteOff 64 0"])
+    #expect(receiver.received == ["noteOn 64 32", "noteOff 64 0"])
   }
 
-  func testParserIgnoresEmptyPackets() {
+  @Test func `Parser ignores empty packets`() {
     sendMessage(bytes: [], channel: -1)
-    XCTAssertTrue(receiver.received.isEmpty)
+    #expect(receiver.received.isEmpty)
   }
 
-  func testParserIgnoresSysEx() {
+  @Test func `Parser ignores SysEx`() {
     var zeros = Array<UInt8>.init(repeating: 0, count: 64)
     zeros[0] = 0xF0
     sendMessage(bytes: zeros, channel: -1)
-    XCTAssertTrue(receiver.received.isEmpty)
+    #expect(receiver.received.isEmpty)
     // No EOX, so the SysEx message continues in the next packet
-    XCTAssertTrue(parser.isInSysEx)
+    #expect(parser.isInSysEx)
   }
 
-  func testParserDeliversMessagesAfterSysEx() {
+  @Test func `Parser delivers messages after SysEx`() {
     sendMessage(bytes: [0xF0, 0x01, 0x02, 0x03, 0xF7, 0x91, 64, 32])
-    XCTAssertEqual(receiver.received, ["systemExclusive 3", "noteOn 64 32"])
-    XCTAssertEqual(receiver.sysExPayloads, [[0x01, 0x02, 0x03]])
-    XCTAssertFalse(parser.isInSysEx)
+    #expect(receiver.received == ["systemExclusive 3", "noteOn 64 32"])
+    #expect(receiver.sysExPayloads == [[0x01, 0x02, 0x03]])
+    #expect(!parser.isInSysEx)
   }
 
-  func testParserHandlesPacketsLargerThan64Bytes() {
+  @Test func `Parser handles packets larger than 64 bytes`() {
     var bytes: [UInt8] = [0xF0] + Array(repeating: 0x55, count: 297) + [0xF7]
     bytes += [0x91, 64, 32]
     sendMessage(bytes: bytes)
-    XCTAssertEqual(receiver.received, ["systemExclusive 297", "noteOn 64 32"])
+    #expect(receiver.received == ["systemExclusive 297", "noteOn 64 32"])
   }
 
-  func testParserDeliversRealTimeMessagesInsideSysEx() {
+  @Test func `Parser delivers real-time messages inside SysEx`() {
     sendMessage(bytes: [0xF0, 0x01, 0xF8, 0x02, 0xFA, 0x03, 0xF7, 0x91, 64, 32])
-    XCTAssertEqual(receiver.received, ["timingClock", "startCurrentSequence", "systemExclusive 3", "noteOn 64 32"])
-    XCTAssertEqual(receiver.sysExPayloads, [[0x01, 0x02, 0x03]])
-    XCTAssertFalse(parser.isInSysEx)
+    #expect(receiver.received == ["timingClock", "startCurrentSequence", "systemExclusive 3", "noteOn 64 32"])
+    #expect(receiver.sysExPayloads == [[0x01, 0x02, 0x03]])
+    #expect(!parser.isInSysEx)
   }
 
-  func testUndefinedRealTimeBytesDoNotTerminateSysEx() {
+  @Test func `Undefined real-time bytes do not terminate SysEx`() {
     sendMessage(bytes: [0xF0, 0x01, 0xF9, 0x02, 0xFD, 0x03])
-    XCTAssertTrue(parser.isInSysEx)
+    #expect(parser.isInSysEx)
     sendMessage(bytes: [0x04, 0xF7])
-    XCTAssertFalse(parser.isInSysEx)
-    XCTAssertEqual(receiver.received, ["systemExclusive 4"])
-    XCTAssertEqual(receiver.sysExPayloads, [[0x01, 0x02, 0x03, 0x04]])
+    #expect(!parser.isInSysEx)
+    #expect(receiver.received == ["systemExclusive 4"])
+    #expect(receiver.sysExPayloads == [[0x01, 0x02, 0x03, 0x04]])
   }
 
-  func testParserHandlesSysExSpanningPackets() {
+  @Test func `Parser handles SysEx spanning packets`() {
     sendMessage(bytes: [0xF0, 0x01, 0x02])
-    XCTAssertTrue(parser.isInSysEx)
+    #expect(parser.isInSysEx)
     sendMessage(bytes: [0x03, 0x04, 0x05])
-    XCTAssertTrue(parser.isInSysEx)
+    #expect(parser.isInSysEx)
     sendMessage(bytes: [0x06, 0xF7, 0x91, 64, 32])
-    XCTAssertFalse(parser.isInSysEx)
+    #expect(!parser.isInSysEx)
     sendMessage(bytes: [0xC1, 7])
-    XCTAssertEqual(receiver.received, ["systemExclusive 6", "noteOn 64 32", "programChange 7"])
-    XCTAssertEqual(receiver.sysExPayloads, [[0x01, 0x02, 0x03, 0x04, 0x05, 0x06]])
+    #expect(receiver.received == ["systemExclusive 6", "noteOn 64 32", "programChange 7"])
+    #expect(receiver.sysExPayloads == [[0x01, 0x02, 0x03, 0x04, 0x05, 0x06]])
   }
 
-  func testParserDeliversRealTimeMessagesInSysExContinuationPacket() {
+  @Test func `Parser delivers real-time messages in SysEx continuation packet`() {
     sendMessage(bytes: [0xF0, 0x01])
     sendMessage(bytes: [0x02, 0xF8, 0x03])
-    XCTAssertTrue(parser.isInSysEx)
+    #expect(parser.isInSysEx)
     sendMessage(bytes: [0xF7])
-    XCTAssertFalse(parser.isInSysEx)
-    XCTAssertEqual(receiver.received, ["timingClock", "systemExclusive 3"])
-    XCTAssertEqual(receiver.sysExPayloads, [[0x01, 0x02, 0x03]])
+    #expect(!parser.isInSysEx)
+    #expect(receiver.received == ["timingClock", "systemExclusive 3"])
+    #expect(receiver.sysExPayloads == [[0x01, 0x02, 0x03]])
   }
 
-  func testStatusByteImplicitlyTerminatesSysEx() {
+  @Test func `Status byte implicitly terminates SysEx`() {
     sendMessage(bytes: [0xF0, 0x01, 0x02, 0x91, 64, 32, 0x03])
     // The note on ends the SysEx message without an EOX, so the payload is dropped. The trailing 0x03 is a stray data
     // byte and is skipped.
-    XCTAssertFalse(parser.isInSysEx)
+    #expect(!parser.isInSysEx)
     sendMessage(bytes: [0x81, 64, 0])
-    XCTAssertEqual(receiver.received, ["noteOn 64 32", "noteOff 64 0"])
+    #expect(receiver.received == ["noteOn 64 32", "noteOff 64 0"])
   }
 
-  func testNewSysExWhileInSysEx() {
+  @Test func `New SysEx while in SysEx`() {
     sendMessage(bytes: [0xF0, 0x01, 0xF0, 0x02])
-    XCTAssertTrue(parser.isInSysEx)
+    #expect(parser.isInSysEx)
     sendMessage(bytes: [0xF7, 0x91, 64, 32])
-    XCTAssertFalse(parser.isInSysEx)
+    #expect(!parser.isInSysEx)
     // The first SysEx message is terminated by the second 0xF0 without an EOX, so it is dropped.
-    XCTAssertEqual(receiver.received, ["systemExclusive 1", "noteOn 64 32"])
-    XCTAssertEqual(receiver.sysExPayloads, [[0x02]])
+    #expect(receiver.received == ["systemExclusive 1", "noteOn 64 32"])
+    #expect(receiver.sysExPayloads == [[0x02]])
   }
 
-  func testSysExStateIsTrackedWithoutReceiver() {
+  @Test func `SysEx state is tracked without receiver`() {
     midi.receiver = nil
     sendMessage(bytes: [0xF0, 0x01])
-    XCTAssertTrue(parser.isInSysEx)
+    #expect(parser.isInSysEx)
     midi.receiver = receiver
     sendMessage(bytes: [0x02, 0x03, 0xF7, 0x91, 64, 32])
-    XCTAssertEqual(receiver.received, ["systemExclusive 3", "noteOn 64 32"])
-    XCTAssertEqual(receiver.sysExPayloads, [[0x01, 0x02, 0x03]])
+    #expect(receiver.received == ["systemExclusive 3", "noteOn 64 32"])
+    #expect(receiver.sysExPayloads == [[0x01, 0x02, 0x03]])
   }
 
-  func testSysExPayloadIsDelivered() {
+  @Test func `SysEx payload is delivered`() {
     sendMessage(bytes: [0xF0, 0x43, 0x10, 0x4C, 0x00, 0x00, 0x7E, 0x00, 0xF7])
-    XCTAssertEqual(receiver.received, ["systemExclusive 7"])
-    XCTAssertEqual(receiver.sysExPayloads, [[0x43, 0x10, 0x4C, 0x00, 0x00, 0x7E, 0x00]])
-    XCTAssertEqual(receiver.receivedGroups, [0])
+    #expect(receiver.received == ["systemExclusive 7"])
+    #expect(receiver.sysExPayloads == [[0x43, 0x10, 0x4C, 0x00, 0x00, 0x7E, 0x00]])
+    #expect(receiver.receivedGroups == [0])
   }
 
-  func testEmptySysExPayloadIsDelivered() {
+  @Test func `Empty SysEx payload is delivered`() {
     sendMessage(bytes: [0xF0, 0xF7])
-    XCTAssertEqual(receiver.sysExPayloads, [[]])
+    #expect(receiver.sysExPayloads == [[]])
   }
 
-  func testConsecutiveSysExMessagesInOnePacket() {
+  @Test func `Consecutive SysEx messages in one packet`() {
     sendMessage(bytes: [0xF0, 0x01, 0x02, 0xF7, 0xF0, 0x03, 0xF7, 0xF0, 0x04, 0x05, 0x06, 0xF7])
-    XCTAssertEqual(receiver.sysExPayloads, [[0x01, 0x02], [0x03], [0x04, 0x05, 0x06]])
+    #expect(receiver.sysExPayloads == [[0x01, 0x02], [0x03], [0x04, 0x05, 0x06]])
   }
 
-  func testSysExIgnoresChannelFilter() {
+  @Test func `SysEx ignores channel filter`() {
     sendMessage(bytes: [0xF0, 0x01, 0xF7, 0x91, 64, 32], channel: 5)
-    XCTAssertEqual(receiver.received, ["systemExclusive 1"])
+    #expect(receiver.received == ["systemExclusive 1"])
   }
 
-  func testSysExWithoutReceiverIsDropped() {
+  @Test func `SysEx without receiver is dropped`() {
     midi.receiver = nil
     sendMessage(bytes: [0xF0, 0x01, 0xF7])
-    XCTAssertFalse(parser.isInSysEx)
-    XCTAssertTrue(receiver.received.isEmpty)
+    #expect(!parser.isInSysEx)
+    #expect(receiver.received.isEmpty)
   }
 
   /**
@@ -238,62 +235,62 @@ class MIDI1ParserTests: MIDITestCase {
     sendMessage(bytes: start + [0xF7] + trailer)
   }
 
-  func testSysExPayloadOfMaximumSizeIsDelivered() {
+  @Test func `SysEx payload of maximum size is delivered`() {
     let payload = (0..<midi.maxSysExSize).map { UInt8($0 & 0x7F) }
     sendSysEx(payload: payload)
-    XCTAssertEqual(receiver.sysExPayloads, [payload])
+    #expect(receiver.sysExPayloads == [payload])
   }
 
-  func testOversizedSysExPayloadIsDropped() {
+  @Test func `Oversized SysEx payload is dropped`() {
     let payload = [UInt8](repeating: 0x11, count: midi.maxSysExSize + 1)
     sendSysEx(payload: payload, trailer: [0x91, 64, 32])
-    XCTAssertEqual(receiver.received, ["noteOn 64 32"])
-    XCTAssertFalse(parser.isInSysEx)
+    #expect(receiver.received == ["noteOn 64 32"])
+    #expect(!parser.isInSysEx)
   }
 
-  func testOversizedSysExPayloadSpanningPacketsIsDropped() {
+  @Test func `Oversized SysEx payload spanning packets is dropped`() {
     let chunk = [UInt8](repeating: 0x22, count: midi.maxSysExSize / 2)
     sendMessage(bytes: [0xF0] + chunk)
     for _ in 0..<4 {
       sendMessage(bytes: chunk)
     }
-    XCTAssertTrue(parser.isInSysEx)
+    #expect(parser.isInSysEx)
     sendMessage(bytes: [0xF7, 0xF8])
-    XCTAssertEqual(receiver.received, ["timingClock"])
+    #expect(receiver.received == ["timingClock"])
   }
 
-  func testSysExAfterOversizedSysExIsDelivered() {
+  @Test func `SysEx after oversized SysEx is delivered`() {
     let payload = [UInt8](repeating: 0x11, count: midi.maxSysExSize + 10)
     sendSysEx(payload: payload)
     sendMessage(bytes: [0xF0, 0x01, 0x02, 0xF7])
-    XCTAssertEqual(receiver.sysExPayloads, [[0x01, 0x02]])
+    #expect(receiver.sysExPayloads == [[0x01, 0x02]])
   }
 
-  func testMaxSysExSizeIsConfigurable() {
-    XCTAssertEqual(MIDI(clientName: "", uniqueId: 1).maxSysExSize, MIDI.defaultMaxSysExSize)
-    XCTAssertEqual(MIDI(clientName: "", uniqueId: 1, maxSysExSize: -1).maxSysExSize, 0)
+  @Test mutating func `Max SysEx size is configurable`() {
+    #expect(MIDI(clientName: "", uniqueId: 1).maxSysExSize == MIDI.defaultMaxSysExSize)
+    #expect(MIDI(clientName: "", uniqueId: 1, maxSysExSize: -1).maxSysExSize == 0)
 
     midi = MIDI(clientName: "", uniqueId: uniqueId, midiProto: .legacy, maxSysExSize: 4)
     midi.receiver = receiver
     parser = .init(midi: midi)
     sendMessage(bytes: [0xF0, 1, 2, 3, 4, 0xF7, 0xF0, 1, 2, 3, 4, 5, 0xF7])
-    XCTAssertEqual(receiver.sysExPayloads, [[1, 2, 3, 4]])
+    #expect(receiver.sysExPayloads == [[1, 2, 3, 4]])
   }
 
-  func testSysExAfterUnterminatedSysExIsDelivered() {
+  @Test func `SysEx after unterminated SysEx is delivered`() {
     sendMessage(bytes: [0xF0, 0x01, 0x02, 0x03, 0x91, 64, 32, 0xF0, 0x04, 0xF7])
-    XCTAssertEqual(receiver.received, ["noteOn 64 32", "systemExclusive 1"])
-    XCTAssertEqual(receiver.sysExPayloads, [[0x04]])
+    #expect(receiver.received == ["noteOn 64 32", "systemExclusive 1"])
+    #expect(receiver.sysExPayloads == [[0x04]])
   }
 
-  func testParserIgnoresNilReceiver() {
+  @Test func `Parser ignores nil receiver`() {
     midi.receiver = nil
     sendMessage(bytes: [0x91, 64, 32, 0x81, 64, 0])
   }
 
   final class DummyReceiver: MorkAndMIDI.ReceiverWithDefaults {}
 
-  func testDefaultReceiverStubs() {
+  @Test func `Default receiver stubs`() {
     let receiver = DummyReceiver()
     midi.receiver = receiver
     sendMessage(bytes: [0x81, 64, 32,
@@ -316,7 +313,7 @@ class MIDI1ParserTests: MIDITestCase {
                        ])
   }
 
-  func testAllMessages() {
+  @Test func `All messages`() {
     sendMessage(bytes: [0x81, 64, 32,
                         0x91, 63, 0,
                         0xA1, 65, 123,
@@ -335,8 +332,7 @@ class MIDI1ParserTests: MIDITestCase {
                         0xFE,
                         0xFF
                        ])
-    XCTAssertEqual(receiver.received,
-                   ["noteOff 64 32",
+    #expect(receiver.received == ["noteOff 64 32",
                     "noteOn 63 0",
                     "polyphonicKeyPressure 65 123",
                     "controlChange 123 45",

@@ -2,8 +2,8 @@
 import os
 @testable import MorkAndMIDI
 import CoreMIDI
+import Foundation
 import Testing
-import XCTest
 
 /// Test monitor. Conforming to `Monitor` makes it `@MainActor`, so its state needs no locking.
 internal final class TestMonitor: Monitor {
@@ -43,6 +43,8 @@ internal final class TestMonitor: Monitor {
 
   private(set) var didConnectToValues = [MIDIUniqueID]()
   private(set) var didSeeValues = [(uniqueId: MIDIUniqueID, group: Int, channel: Int)]()
+  /// Number of times the `expected` event has been seen. Used to detect over-fulfillment.
+  private(set) var fulfillmentCount = 0
 
   init() {
     self.expected = nil
@@ -54,7 +56,11 @@ internal final class TestMonitor: Monitor {
     self.fulfiller = fulfiller
   }
 
-  func fulfill(_ kind: ExpectationKind) { if kind == expected { fulfiller?() } }
+  func fulfill(_ kind: ExpectationKind) {
+    guard kind == expected else { return }
+    fulfillmentCount += 1
+    fulfiller?()
+  }
 }
 
 internal extension TestMonitor {
@@ -86,7 +92,16 @@ internal extension TestMonitor {
 /// True if this process may create virtual MIDI sources. On iOS, CoreMIDI only allows that for apps that declare the
 /// `audio` background mode; a Swift package test bundle has no Info.plist to declare it, so creation fails with
 /// `kMIDINotPermitted`. Evaluated once by probing with a temporary client and source.
-let virtualSourcesAllowed: Bool = {
+///
+/// CoreMIDI delivers client notifications on the run loop of the thread that created the *first* client in the process
+/// (see `MIDIClientCreate` in MIDIServices.h). This probe is usually that first client, and Swift Testing evaluates
+/// trait conditions on a background thread whose run loop never runs -- if the probe ran there, no `MIDI` instance would
+/// ever see a setup change. So always probe on the main thread.
+let virtualSourcesAllowed: Bool = Thread.isMainThread ? probeVirtualSources() : DispatchQueue.main.sync {
+  probeVirtualSources()
+}
+
+private func probeVirtualSources() -> Bool {
   var client = MIDIClientRef()
   guard MIDIClientCreateWithBlock("VirtualSourceProbe" as CFString, &client, nil) == noErr else { return false }
   defer { MIDIClientDispose(client) }
@@ -94,37 +109,15 @@ let virtualSourcesAllowed: Bool = {
   let err = MIDISourceCreateWithProtocol(client, "VirtualSourceProbe" as CFString, ._2_0, &source)
   if err == noErr { MIDIEndpointDispose(source) }
   return err != kMIDINotPermitted
-}()
+}
 
-/// Why tests that need virtual MIDI sources are skipped. Used with `.enabled(if: virtualSourcesAllowed, ...)`.
-let virtualSourcesNotAllowedReason: Comment = """
-  Creating virtual MIDI sources is not permitted (kMIDINotPermitted). On iOS this requires the 'audio' \
-  background mode, which a Swift package test bundle cannot declare.
-  """
+extension Trait where Self == ConditionTrait {
 
-extension XCTestCase {
-
-  /// Skip the current test if virtual MIDI sources cannot be created (e.g. when running in the iOS simulator).
-  func requireVirtualSources() throws {
-    try XCTSkipUnless(virtualSourcesAllowed, virtualSourcesNotAllowedReason.rawValue)
-  }
-
-  public func delay(sec timeout: Double) {
-    let delayExpectation = XCTestExpectation()
-    delayExpectation.isInverted = true
-    wait(for: [delayExpectation], timeout: timeout)
-  }
-
-  struct Timer {
-    let start = Date()
-    var elapsed: TimeInterval { start.distance(to: Date()) }
-  }
-
-  public func checkUntil(elapsed: TimeInterval, pause: Double = 0.1, _ condition: () -> Bool) {
-    let timer = Timer()
-    while !condition() && timer.elapsed < elapsed {
-      delay(sec: pause)
-    }
-    XCTAssertTrue(timer.elapsed < elapsed)
+  /// Skip a test or suite if virtual MIDI sources cannot be created (e.g. when running in the iOS simulator).
+  static var requiresVirtualSources: Self {
+    .enabled(if: virtualSourcesAllowed, """
+      Creating virtual MIDI sources is not permitted (kMIDINotPermitted). On iOS this requires the 'audio' \
+      background mode, which a Swift package test bundle cannot declare.
+      """)
   }
 }
