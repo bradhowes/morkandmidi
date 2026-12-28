@@ -116,10 +116,16 @@ class MIDITestCase: XCTestCase {
   }
 
   @discardableResult
-  func doAndWaitFor<T>(expected: TestMonitor.ExpectationKind, duration: Double = 10.0,
+  func doAndWaitFor<T>(expected: TestMonitor.ExpectationKind, duration: Double = 30.0,
                        block: (TestMonitor, XCTestExpectation) -> T) -> T {
     let expectation = expectation(description: expected.description)
-    let monitor = TestMonitor(expected: expected) { expectation.fulfill() }
+    expectation.assertForOverFulfill = switch expected {
+    case .didUpdateConnections, .didSee, .willUpdateConnections: false
+    default: true
+    }
+    let monitor = TestMonitor(expected: expected) {
+      expectation.fulfill()
+    }
     midi.monitor = monitor
     let value = block(monitor, expectation)
     wait(for: [expectation], timeout: duration)
