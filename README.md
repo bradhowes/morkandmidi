@@ -1,9 +1,8 @@
-[![Swift](https://github.com/bradhowes/morkandmidi/workflows/CI/badge.svg)]()
-[![COV](https://img.shields.io/endpoint?url=https://gist.githubusercontent.com/bradhowes/1190477db6ce37d6f5d8e8be5ac6b752/raw/MorkAndMIDI-coverage.json)](https://github.com/bradhowes/morkandmidi/blob/main/.github/workflows/CI.yml)
-[![](https://img.shields.io/endpoint?url=https%3A%2F%2Fswiftpackageindex.com%2Fapi%2Fpackages%2Fbradhowes%2Fmorkandmidi%2Fbadge%3Ftype%3Dswift-versions)](https://swiftpackageindex.com/bradhowes/morkandmidi)
-[![](https://img.shields.io/endpoint?url=https%3A%2F%2Fswiftpackageindex.com%2Fapi%2Fpackages%2Fbradhowes%2Fmorkandmidi%2Fbadge%3Ftype%3Dplatforms)](https://swiftpackageindex.com/bradhowes/morkandmidi)
-[![License: MIT](https://img.shields.io/badge/License-MIT-A31F34.svg)](https://opensource.org/licenses/MIT)
-
+[![CI][status]][ci]
+[![COV][cov]][ci]
+[![][spiv]][spi]
+[![][spip]][spi]
+[![License: MIT][mit]][license]
 
 # MorkAndMIDI
 
@@ -11,7 +10,7 @@ A really thin Swift layer on top of [Core MIDI](https://developer.apple.com/docu
 that opens a virtual MIDI destination and port and connects to any MIDI endpoints that appear on the network,
 no questions asked.
 
-Currently just supports MIDI v1 messaging, but it does use Apple's v2 interface which provides for mapping v2 to v1. There is a v2 parser for processing MIDI v2 messages, but it is experimental.
+Supports both MIDI v1 and MIDI v2 messaging with independent parsers.
 
 # Features
 
@@ -114,8 +113,11 @@ The package builds in Swift 6 language mode with complete strict concurrency che
 * `MIDI.connectionFilter` is called on an internal queue and must be `@Sendable`.
 
 
-[License Badge]: https://img.shields.io/github/license/bradhowes/AStar.svg?color=yellow "MIT License"
-[License]: https://github.com/bradhowes/AStar/blob/master/LICENSE.txt
-
-[Swift Badge]: https://img.shields.io/badge/swift-5.3-orange.svg "Swift 5.3"
-[Swift]: https://swift.org/blog/swift-5-3-released/
+[ci]: https://github.com/bradhowes/morkandmidi/actions/workflows/CI.yml
+[status]: https://github.com/bradhowes/morkandmidi/workflows/CI/badge.svg
+[cov]: https://img.shields.io/endpoint?url=https%3A%2F%2Fgist.githubusercontent.com%2Fbradhowes%2F1190477db6ce37d6f5d8e8be5ac6b752%2Fraw%2FMorkAndMIDI-coverage.json
+[spi]: https://swiftpackageindex.com/bradhowes/morkandmidi
+[spiv]: https://img.shields.io/endpoint?url=https%3A%2F%2Fswiftpackageindex.com%2Fapi%2Fpackages%2Fbradhowes%2Fmorkandmidi%2Fbadge%3Ftype%3Dswift-versions
+[spip]: https://img.shields.io/endpoint?url=https%3A%2F%2Fswiftpackageindex.com%2Fapi%2Fpackages%2Fbradhowes%2Fmorkandmidi%2Fbadge%3Ftype%3Dplatforms
+[mit]: https://img.shields.io/badge/License-MIT-A31F34.svg
+[license]: https://opensource.org/licenses/MIT
