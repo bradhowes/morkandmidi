@@ -2,6 +2,7 @@
 import os
 @testable import MorkAndMIDI
 import CoreMIDI
+import Testing
 import XCTest
 
 /// Test monitor. Conforming to `Monitor` makes it `@MainActor`, so its state needs no locking.
@@ -95,14 +96,17 @@ let virtualSourcesAllowed: Bool = {
   return err != kMIDINotPermitted
 }()
 
+/// Why tests that need virtual MIDI sources are skipped. Used with `.enabled(if: virtualSourcesAllowed, ...)`.
+let virtualSourcesNotAllowedReason: Comment = """
+  Creating virtual MIDI sources is not permitted (kMIDINotPermitted). On iOS this requires the 'audio' \
+  background mode, which a Swift package test bundle cannot declare.
+  """
+
 extension XCTestCase {
 
   /// Skip the current test if virtual MIDI sources cannot be created (e.g. when running in the iOS simulator).
   func requireVirtualSources() throws {
-    try XCTSkipUnless(virtualSourcesAllowed, """
-      Creating virtual MIDI sources is not permitted (kMIDINotPermitted). On iOS this requires the 'audio' \
-      background mode, which a Swift package test bundle cannot declare.
-      """)
+    try XCTSkipUnless(virtualSourcesAllowed, virtualSourcesNotAllowedReason.rawValue)
   }
 
   public func delay(sec timeout: Double) {

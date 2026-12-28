@@ -2,34 +2,34 @@
 
 @testable import MorkAndMIDI
 import CoreMIDI
-import XCTest
+import Testing
 
-class OSStatusTests: XCTestCase {
+struct OSStatusTests {
 
-  func testNames() {
-    XCTAssertEqual(noErr.tag, "OK")
-    XCTAssertEqual(kMIDIInvalidClient.tag, "kMIDIInvalidClient")
-    XCTAssertEqual(kMIDIInvalidPort.tag, "kMIDIInvalidPort")
-    XCTAssertEqual(kMIDIWrongEndpointType.tag, "kMIDIWrongEndpointType")
-    XCTAssertEqual(kMIDINoConnection.tag, "kMIDINoConnection")
-    XCTAssertEqual(kMIDIUnknownEndpoint.tag, "kMIDIUnknownEndpoint")
-    XCTAssertEqual(kMIDIUnknownProperty.tag, "kMIDIUnknownProperty")
-    XCTAssertEqual(kMIDIWrongPropertyType.tag, "kMIDIWrongPropertyType")
-    XCTAssertEqual(kMIDINoCurrentSetup.tag, "kMIDINoCurrentSetup")
-    XCTAssertEqual(kMIDIMessageSendErr.tag, "kMIDIMessageSendErr")
-    XCTAssertEqual(kMIDIServerStartErr.tag, "kMIDIServerStartErr")
-    XCTAssertEqual(kMIDISetupFormatErr.tag, "kMIDISetupFormatErr")
-    XCTAssertEqual(kMIDIWrongThread.tag, "kMIDIWrongThread")
-    XCTAssertEqual(kMIDIObjectNotFound.tag, "kMIDIObjectNotFound")
-    XCTAssertEqual(kMIDIIDNotUnique.tag, "kMIDIIDNotUnique")
-    XCTAssertEqual(kMIDINotPermitted.tag, "kMIDINotPermitted")
-    XCTAssertEqual(kMIDIMessageSendErr.tag, "kMIDIMessageSendErr")
-    XCTAssertEqual(kMIDIUnknownError.tag, "???")
+  @Test func names() {
+    #expect(noErr.tag == "OK")
+    #expect(kMIDIInvalidClient.tag == "kMIDIInvalidClient")
+    #expect(kMIDIInvalidPort.tag == "kMIDIInvalidPort")
+    #expect(kMIDIWrongEndpointType.tag == "kMIDIWrongEndpointType")
+    #expect(kMIDINoConnection.tag == "kMIDINoConnection")
+    #expect(kMIDIUnknownEndpoint.tag == "kMIDIUnknownEndpoint")
+    #expect(kMIDIUnknownProperty.tag == "kMIDIUnknownProperty")
+    #expect(kMIDIWrongPropertyType.tag == "kMIDIWrongPropertyType")
+    #expect(kMIDINoCurrentSetup.tag == "kMIDINoCurrentSetup")
+    #expect(kMIDIMessageSendErr.tag == "kMIDIMessageSendErr")
+    #expect(kMIDIServerStartErr.tag == "kMIDIServerStartErr")
+    #expect(kMIDISetupFormatErr.tag == "kMIDISetupFormatErr")
+    #expect(kMIDIWrongThread.tag == "kMIDIWrongThread")
+    #expect(kMIDIObjectNotFound.tag == "kMIDIObjectNotFound")
+    #expect(kMIDIIDNotUnique.tag == "kMIDIIDNotUnique")
+    #expect(kMIDINotPermitted.tag == "kMIDINotPermitted")
+    #expect(kMIDIMessageSendErr.tag == "kMIDIMessageSendErr")
+    #expect(kMIDIUnknownError.tag == "???")
   }
 
-  func testWasSuccessful() {
-    XCTAssertTrue(noErr.wasSuccessful(log, "hello"))
-    XCTAssertFalse(kMIDIInvalidPort.wasSuccessful(log, "hello"))
+  @Test func wasSuccessful() {
+    #expect(noErr.wasSuccessful(log, "hello"))
+    #expect(!kMIDIInvalidPort.wasSuccessful(log, "hello"))
   }
 }
 

@@ -2,17 +2,17 @@
 
 @testable import MorkAndMIDI
 import CoreMIDI
-import XCTest
+import Testing
 
-class MIDINotificationMessageIDTests: XCTestCase {
+struct MIDINotificationMessageIDTests {
 
-  func testNames() {
-    XCTAssertEqual(MIDINotificationMessageID.msgSetupChanged.tag, "msgSetupChanged")
-    XCTAssertEqual(MIDINotificationMessageID.msgObjectAdded.tag, "msgObjectAdded")
-    XCTAssertEqual(MIDINotificationMessageID.msgObjectRemoved.tag, "msgObjectRemoved")
-    XCTAssertEqual(MIDINotificationMessageID.msgPropertyChanged.tag, "msgPropertyChanged")
-    XCTAssertEqual(MIDINotificationMessageID.msgIOError.tag, "msgIOError")
-    XCTAssertEqual(MIDINotificationMessageID.msgThruConnectionsChanged.tag, "msgThruConnectionsChanged")
-    XCTAssertEqual(MIDINotificationMessageID.msgSerialPortOwnerChanged.tag, "msgSerialPortOwnerChanged")
+  @Test func names() {
+    #expect(MIDINotificationMessageID.msgSetupChanged.tag == "msgSetupChanged")
+    #expect(MIDINotificationMessageID.msgObjectAdded.tag == "msgObjectAdded")
+    #expect(MIDINotificationMessageID.msgObjectRemoved.tag == "msgObjectRemoved")
+    #expect(MIDINotificationMessageID.msgPropertyChanged.tag == "msgPropertyChanged")
+    #expect(MIDINotificationMessageID.msgIOError.tag == "msgIOError")
+    #expect(MIDINotificationMessageID.msgThruConnectionsChanged.tag == "msgThruConnectionsChanged")
+    #expect(MIDINotificationMessageID.msgSerialPortOwnerChanged.tag == "msgSerialPortOwnerChanged")
   }
 }

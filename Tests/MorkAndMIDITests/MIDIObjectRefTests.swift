@@ -2,87 +2,86 @@
 
 @testable import MorkAndMIDI
 import CoreMIDI
-import XCTest
+import Testing
 
-class MIDIObjectRefTests: XCTestCase {
+/// A `final class` rather than a `struct` so that `deinit` can dispose of the MIDI client created in `init`.
+final class MIDIObjectRefTests {
 
   let clientName = "TestClient"
   var client: MIDIClientRef = .init()
 
-  override func setUp() async throws {
-    client = .init()
+  init() {
     let err = MIDIClientCreateWithBlock(clientName as CFString, &client, nil)
-    XCTAssertEqual(err, noErr)
+    #expect(err == noErr)
   }
 
-  override func tearDown() {
+  deinit {
     MIDIClientDispose(client)
-    client = .init()
   }
 
-  func testUnknownProp() {
-    XCTAssertEqual(client.get("blahblahblah" as CFString), "")
+  @Test func `Unknown properties are empty`() {
+    #expect(client.get("blahblahblah" as CFString) == "")
     let endpoint = MIDIEndpointRef()
-    XCTAssertEqual(endpoint.name, "")
-    XCTAssertEqual(endpoint.displayName, "")
-    XCTAssertEqual(endpoint.manufacturer, "")
+    #expect(endpoint.name == "")
+    #expect(endpoint.displayName == "")
+    #expect(endpoint.manufacturer == "")
   }
-  
-  func testName() {
-    XCTAssertEqual(client.name, clientName)
+
+  @Test func name() {
+    #expect(client.name == clientName)
     client.name = "TestClient2"
-    XCTAssertEqual(client.name, "TestClient2")
+    #expect(client.name == "TestClient2")
   }
 
-  func testModel() {
-    XCTAssertEqual(client.model, "")
+  @Test func model() {
+    #expect(client.model == "")
     client.model = "Model T"
-    XCTAssertEqual(client.model, "Model T")
+    #expect(client.model == "Model T")
   }
 
-  func testManufacturer() {
-    XCTAssertEqual(client.manufacturer, "")
+  @Test func manufacturer() {
+    #expect(client.manufacturer == "")
     client.manufacturer = "ApplePie"
-    XCTAssertEqual(client.manufacturer, "ApplePie")
+    #expect(client.manufacturer == "ApplePie")
   }
 
-  func testDisplayName() throws {
-    try requireVirtualSources()
+  @Test(.enabled(if: virtualSourcesAllowed, virtualSourcesNotAllowedReason))
+  func displayName() {
     let sourceName = "Source1"
     var source = MIDIEndpointRef()
     let err = MIDISourceCreateWithProtocol(client, sourceName as CFString, ._2_0, &source)
-    XCTAssertEqual(err, noErr)
-    XCTAssertEqual(source.displayName, "Source1")
+    #expect(err == noErr)
+    #expect(source.displayName == "Source1")
   }
 
-  func testUniqueId() throws {
-    try requireVirtualSources()
+  @Test(.enabled(if: virtualSourcesAllowed, virtualSourcesNotAllowedReason))
+  func `Unique IDs must be unique`() {
     let source1Name = "Source1"
     var source1 = MIDIEndpointRef()
     var err = MIDISourceCreateWithProtocol(client, source1Name as CFString, ._2_0, &source1)
-    XCTAssertEqual(err, noErr)
+    #expect(err == noErr)
     source1.uniqueId = 1
-    XCTAssertEqual(source1.uniqueId, 1)
+    #expect(source1.uniqueId == 1)
 
     let source2Name = "Source2"
     var source2 = MIDIEndpointRef()
     err = MIDISourceCreateWithProtocol(client, source2Name as CFString, ._2_0, &source2)
-    XCTAssertEqual(err, noErr)
+    #expect(err == noErr)
     source2.uniqueId = 1
-    XCTAssertNotEqual(source2.uniqueId, 1)
+    #expect(source2.uniqueId != 1)
     source2.uniqueId = 2
-    XCTAssertEqual(source2.uniqueId, 2)
+    #expect(source2.uniqueId == 2)
   }
 
-  func testVisibility() {
+  @Test func visibility() {
     var client = MIDIClientRef()
     let clientName = "TestClient"
     let err = MIDIClientCreateWithBlock(clientName as CFString, &client, nil)
-    XCTAssertEqual(err, noErr)
-    XCTAssertEqual(client.hidden, false)
+    #expect(err == noErr)
+    #expect(client.hidden == false)
     client.hidden = true
-    XCTAssertEqual(client.hidden, true)
+    #expect(client.hidden == true)
     client.hidden = false
-    XCTAssertEqual(client.hidden, false)
+    #expect(client.hidden == false)
   }
 }

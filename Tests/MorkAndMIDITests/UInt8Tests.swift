@@ -1,31 +1,31 @@
 // Copyright © 2021-2026 Brad Howes. All rights reserved.
 
-import XCTest
+import Testing
 @testable import MorkAndMIDI
 
-class UInt8Tests: XCTestCase {
+struct UInt8Tests {
 
-  func testUInt8Nibbles() {
+  @Test func nibbles() {
     let z = UInt8(0x3C)
-    XCTAssertEqual(z.highNibble, 0x03)
-    XCTAssertEqual(z.lowNibble, 0x0C)
+    #expect(z.highNibble == 0x03)
+    #expect(z.lowNibble == 0x0C)
   }
 
-  func testUInt8BitAccess() {
+  @Test func bitAccess() {
     let z = UInt8(0xA5)
-    XCTAssertTrue(z[0])
-    XCTAssertFalse(z[1])
-    XCTAssertTrue(z[2])
-    XCTAssertFalse(z[3])
-    XCTAssertFalse(z[4])
-    XCTAssertTrue(z[5])
-    XCTAssertFalse(z[6])
-    XCTAssertTrue(z[7])
+    #expect(z[0])
+    #expect(!z[1])
+    #expect(z[2])
+    #expect(!z[3])
+    #expect(!z[4])
+    #expect(z[5])
+    #expect(!z[6])
+    #expect(z[7])
   }
 
-  func testHexRepresentation() {
-    XCTAssertEqual(UInt8(0).hex, "0x00")
-    XCTAssertEqual(UInt8(255).hex, "0xFF")
-    XCTAssertEqual(UInt8(128).hex, "0x80")
+  @Test func hexRepresentation() {
+    #expect(UInt8(0).hex == "0x00")
+    #expect(UInt8(255).hex == "0xFF")
+    #expect(UInt8(128).hex == "0x80")
   }
 }
