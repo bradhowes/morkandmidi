@@ -1,0 +1,9 @@
+{
+  "id" : "6d207bbd-0227-410b-8dcd-c35ef5ba3337",
+  "targets" : [
+    {
+      "id" : "ad79f530-2793-4e7d-83a2-549604b5e362",
+      "name" : "MorkAndMIDIHost"
+    }
+  ]
+}
