@@ -5,9 +5,9 @@ import Foundation
 import os
 
 /**
- Connects to any and all MIDI sources, processing all messages it sees. Create an instance, choose one or more ways to
- receive the incoming MIDI traffic as `MIDIEvent` values, and optionally set a `monitor` to learn about connectivity
- changes. Incoming messages are delivered in three ways, which may be used together:
+ Connects to any and all MIDI sources, processing all messages it sees. Create an instance and choose one or more ways
+ to receive the incoming MIDI traffic as `MIDIEvent` values. Observe `status` or iterate `connectionEvents()` to learn
+ about connectivity changes. Incoming messages are delivered in three ways, which may be used together:
 
  - `onEvent` -- a closure called directly on CoreMIDI's high-priority receive thread, with no thread hop, so latency is
    as low as possible. It must be thread-safe and return quickly.
@@ -18,8 +18,8 @@ import os
  Threading model:
 
  - `MIDI` is `Sendable` and may be used from any thread. Only `start()` is restricted to the main actor.
- - `Monitor` methods are always delivered asynchronously on the main actor, in the order the events occurred.
  - `status` is an `@Observable` main-actor mirror of the connection state that is suitable for driving UI.
+ - `connectionEvents(bufferingPolicy:)` streams connection changes, in the order they occurred, to any task.
  */
 public final class MIDI: Sendable {
   /// Default maximum number of SysEx payload bytes that will be collected
@@ -157,23 +157,69 @@ public final class MIDI: Sendable {
   public func events(
     bufferingPolicy: AsyncStream<MIDIEvent>.Continuation.BufferingPolicy = .bufferingNewest(1024)
   ) -> AsyncStream<MIDIEvent> {
-    let (stream, continuation) = AsyncStream.makeStream(of: MIDIEvent.self, bufferingPolicy: bufferingPolicy)
+    makeStream(\.eventStreams, bufferingPolicy: bufferingPolicy)
+  }
+
+  /**
+   A change in the connections of a `MIDI` instance.
+   */
+  public enum ConnectionEvent: Sendable, Hashable {
+    /// A connection was made to the source endpoint with the given unique ID
+    case connected(MIDIUniqueID)
+    /// The connection to the source endpoint with the given unique ID went away, either because the endpoint
+    /// disappeared, `disconnect(from:)` was called, or the `MIDI` instance stopped
+    case disconnected(MIDIUniqueID)
+    /// The group or channel found in messages from the source endpoint with the given unique ID changed. This is not
+    /// sent for every message, only when the values differ from the last ones seen. `group` is -1 for messages from
+    /// MIDI 1.0 byte streams, which have no group.
+    case activity(MIDIUniqueID, group: Int, channel: Int)
+  }
+
+  /**
+   Obtain a new stream of connection changes. Each call returns a new, independent stream; the stream ends when the
+   `MIDI` instance goes away, and stops receiving changes when its consumer stops iterating it. Use `status` for the
+   current state.
+
+   - parameter bufferingPolicy: what to do with changes that arrive while the consumer is busy. The default keeps the
+   newest 1024 changes.
+   - returns: the new stream
+   */
+  public func connectionEvents(
+    bufferingPolicy: AsyncStream<ConnectionEvent>.Continuation.BufferingPolicy = .bufferingNewest(1024)
+  ) -> AsyncStream<ConnectionEvent> {
+    makeStream(\.connectionStreams, bufferingPolicy: bufferingPolicy)
+  }
+
+  /**
+   Create a stream that stays registered in the given `State` list until it is terminated.
+
+   - parameter streams: the list of streams in `State` to register the stream in
+   - parameter bufferingPolicy: the buffering policy of the stream
+   - returns: the new stream
+   */
+  private func makeStream<Element: Sendable>(
+    _ streams: WritableKeyPath<State, [StreamEntry<Element>]> & Sendable,
+    bufferingPolicy: AsyncStream<Element>.Continuation.BufferingPolicy
+  ) -> AsyncStream<Element> {
+    let (stream, continuation) = AsyncStream.makeStream(of: Element.self, bufferingPolicy: bufferingPolicy)
     let id = state.withLock { state in
       let id = state.nextStreamId
       state.nextStreamId += 1
-      state.streams.append(.init(id: id, continuation: continuation))
+      state[keyPath: streams].append(.init(id: id, continuation: continuation))
       return id
     }
     continuation.onTermination = { [weak self] _ in
-      self?.state.withLock { $0.streams.removeAll { $0.id == id } }
+      self?.state.withLock { $0[keyPath: streams].removeAll { $0.id == id } }
     }
     return stream
   }
 
-  /// Delegate which will receive notifications about MIDI connectivity on the main actor. Held weakly.
-  public var monitor: (any Monitor)? {
-    get { state.withLock { $0.monitor } }
-    set { state.withLock { $0.monitor = newValue } }
+  /// Send a connection change to all connection event streams
+  private func emit(_ event: ConnectionEvent) {
+    let streams = state.withLock { $0.connectionStreams }
+    for stream in streams {
+      stream.continuation.yield(event)
+    }
   }
 
   enum Parser: Sendable {
@@ -193,17 +239,17 @@ public final class MIDI: Sendable {
     }
   }
 
-  /// An `AsyncStream` created by `events(bufferingPolicy:)`
-  struct EventStream: Sendable {
+  /// An `AsyncStream` created by `events(bufferingPolicy:)` or `connectionEvents(bufferingPolicy:)`
+  struct StreamEntry<Element: Sendable>: Sendable {
     let id: Int
-    let continuation: AsyncStream<MIDIEvent>.Continuation
+    let continuation: AsyncStream<Element>.Continuation
   }
 
   /// Snapshot of what a parser needs to filter and deliver messages. Taken once per packet.
   struct ReceiveContext: Sendable {
     let onEvent: (@Sendable (MIDIEvent) -> Void)?
     let eventQueue: MIDIEventQueue?
-    let streams: [EventStream]
+    let streams: [StreamEntry<MIDIEvent>]
     let channelFilter: Int
     let groupFilter: Int
 
@@ -235,9 +281,9 @@ public final class MIDI: Sendable {
     var connectionFilter: (@Sendable (MIDIUniqueID) -> Bool)?
     var statusUpdatePending = false
     var onEvent: (@Sendable (MIDIEvent) -> Void)?
-    var streams = [EventStream]()
+    var eventStreams = [StreamEntry<MIDIEvent>]()
+    var connectionStreams = [StreamEntry<ConnectionEvent>]()
     var nextStreamId = 0
-    weak var monitor: (any Monitor)?
   }
 
   /**
@@ -301,7 +347,7 @@ connected: \(connected)
   /// Snapshot of the event consumers and filters for use by the parsers.
   var receiveContext: ReceiveContext {
     state.withLock {
-      .init(onEvent: $0.onEvent, eventQueue: eventQueue, streams: $0.streams, channelFilter: $0.channelFilter,
+      .init(onEvent: $0.onEvent, eventQueue: eventQueue, streams: $0.eventStreams, channelFilter: $0.channelFilter,
             groupFilter: $0.groupFilter)
     }
   }
@@ -345,29 +391,16 @@ connected: \(connected)
    Tear down MIDI plumbing.
    */
   deinit {
-    // End the event streams. Their termination handlers hold `self` weakly, so they do nothing now.
-    let streams = state.withLock { $0.streams }
-    streams.forEach { $0.continuation.finish() }
-    notifyMonitor { $0.willUninitialize() }
+    // End the streams. Their termination handlers hold `self` weakly, so they do nothing now.
+    let (eventStreams, connectionStreams) = state.withLock { ($0.eventStreams, $0.connectionStreams) }
+    eventStreams.forEach { $0.continuation.finish() }
+    connectionStreams.forEach { $0.continuation.finish() }
   }
 }
 
 // MARK: - Main actor delivery
 
 extension MIDI {
-
-  /**
-   Deliver an event to the current monitor on the main actor. Events are queued on the main dispatch queue so they
-   arrive in the order they were posted, regardless of the thread that posted them.
-
-   - parameter event: the closure to run with the monitor
-   */
-  private func notifyMonitor(_ event: @escaping @MainActor @Sendable (any Monitor) -> Void) {
-    guard let monitor else { return }
-    DispatchQueue.main.async {
-      MainActor.assumeIsolated { event(monitor) }
-    }
-  }
 
   /**
    Schedule an update of `status` on the main actor. Multiple requests made before the update runs are coalesced into
@@ -389,9 +422,11 @@ extension MIDI {
   private func updateStatus() {
     let snapshot = state.withLock { state in
       state.statusUpdatePending = false
-      return (state.activeConnections, state.channels, state.groups)
+      return (state.inputPort != MIDIPortRef(), state.activeConnections, state.channels, state.groups)
     }
-    status.update(activeConnections: snapshot.0, channels: snapshot.1, groups: snapshot.2)
+    // Querying the source endpoints talks to CoreMIDI, so do it outside of the lock.
+    status.update(isRunning: snapshot.0, activeConnections: snapshot.1, channels: snapshot.2, groups: snapshot.3,
+                  sources: sourceConnections)
   }
 }
 
@@ -405,19 +440,13 @@ extension MIDI {
   public func start() -> Bool {
     guard inputPort == MIDIPortRef() else { return false }
     guard createClient() else { return false }
-    notifyMonitor { $0.didInitialize() }
-
     guard createInputPort() else { return false }
     initializeInputPort()
-    let inputPort = self.inputPort
-    notifyMonitor { $0.didCreate(inputPort: inputPort) }
-
     configureNetworkConnections()
+    scheduleStatusUpdate()
     self.connectionQueue.async { [weak self] in
       self?.updateConnections()
     }
-
-    notifyMonitor { $0.didStart() }
     return true
   }
 
@@ -432,7 +461,6 @@ extension MIDI {
     }
 
     if inputPort != MIDIPortRef() {
-      notifyMonitor { $0.willDelete(inputPort: inputPort) }
       MIDIPortDispose(inputPort)
         .wasSuccessful(log, "MIDIPortDispose")
 
@@ -442,20 +470,21 @@ extension MIDI {
       //  .wasSuccessful(log, "MIDIClientDispose")
     }
 
-    state.withLock { state in
+    let dropped = state.withLock { state in
+      let dropped = state.activeConnections
       state.channels.removeAll()
       state.groups.removeAll()
       state.activeConnections.removeAll()
       state.connectionState.removeAll()
+      return dropped
     }
     scheduleStatusUpdate()
-
-    notifyMonitor { $0.didStop() }
+    dropped.sorted().forEach { emit(.disconnected($0)) }
   }
 
   /**
    Associate a channel number with the unique ID of a connection endpoint. Called by a parser to convey what group/channel is
-   currenty being sent from a connection. The monitor is only notified when the values change.
+   currenty being sent from a connection. An `activity` connection event is only sent when the values change.
 
    - parameter uniqueId: the uniqueId of the endpoints
    - parameter group: the group number
@@ -472,7 +501,7 @@ extension MIDI {
 
     log.debug("updateEndpointInfo - uniqueId: \(uniqueId.asHex) group: \(group) channel: \(channel)")
     scheduleStatusUpdate()
-    notifyMonitor { $0.didSee(uniqueId: uniqueId, group: group, channel: channel) }
+    emit(.activity(uniqueId, group: group, channel: channel))
   }
 
   /**
@@ -489,10 +518,7 @@ extension MIDI {
       return false
     }
     return connectionQueue.sync {
-      guard self.connectSource(endpoint: endpoints[0], unchecked: unchecked) != nil else { return false }
-      self.state.withLock { _ = $0.activeConnections.insert(uniqueId) }
-      self.scheduleStatusUpdate()
-      return true
+      self.connectSource(endpoint: endpoints[0], unchecked: unchecked) != nil
     }
   }
 
@@ -626,7 +652,6 @@ extension MIDI {
 
   private func updateConnections() {
     log.info("updateConnections - BEGIN")
-    notifyMonitor { $0.willUpdateConnections() }
 
     // Doing this just to dump the current state
     _ = self.sourceConnections
@@ -648,8 +673,6 @@ extension MIDI {
     scheduleStatusUpdate()
 
     log.debug("activeConnections: \(activeConnections.map(\.asHex))")
-
-    notifyMonitor { $0.didUpdateConnections(connected: added, disappeared: disappeared) }
   }
 
   private func connectSource(endpoint: MIDIEndpointRef, unchecked: Bool = false) -> MIDIEndpointRef? {
@@ -678,7 +701,11 @@ extension MIDI {
     let success = MIDIPortConnectSource(inputPort, endpoint, endpoint.refCon)
       .wasSuccessful(log, "MIDIPortConnectSource")
     if success {
-      notifyMonitor { $0.didConnect(to: uniqueId) }
+      // Record the connection before announcing it, so that `activeConnections` already holds it for consumers of the
+      // event.
+      state.withLock { _ = $0.activeConnections.insert(uniqueId) }
+      scheduleStatusUpdate()
+      emit(.connected(uniqueId))
     } else {
       state.withLock { _ = $0.connectionState.removeValue(forKey: endpoint) }
     }
@@ -691,15 +718,18 @@ extension MIDI {
     log.info("disconnectSource BEGIN - \(uniqueId.asHex)")
 
     // Scan the known connections for endpoints that have the give uniqueId value and clean up their connection state.
-    let (found, inputPort) = state.withLock { state in
-      state.activeConnections.remove(uniqueId)
+    let (found, inputPort, wasConnected) = state.withLock { state in
+      let wasConnected = state.activeConnections.remove(uniqueId) != nil
       state.groups.removeValue(forKey: uniqueId)
       state.channels.removeValue(forKey: uniqueId)
       let found = state.connectionState.keys.filter { $0.uniqueId == uniqueId }
       found.forEach { state.connectionState.removeValue(forKey: $0) }
-      return (found, state.inputPort)
+      return (found, state.inputPort, wasConnected)
     }
     scheduleStatusUpdate()
+    if wasConnected {
+      emit(.disconnected(uniqueId))
+    }
 
     // Disconnect from the endpoints outside of the lock. Return the collection of endpoint values that were affected.
     for endpoint in found {

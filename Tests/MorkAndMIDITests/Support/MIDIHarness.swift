@@ -12,13 +12,11 @@ import Testing
 struct CoreMIDITests {}
 
 /**
- Per-test CoreMIDI fixture, replacing the old `MIDITestCase` base class. Creating one builds a `MIDI` instance, starts
- it, and waits for its first connection update. Destroying it disposes of any virtual sources and stops the `MIDI`
- instance.
+ Per-test CoreMIDI fixture. Creating one builds a `MIDI` instance and starts it. Destroying it disposes of any virtual
+ sources and stops the `MIDI` instance.
 
- It is main-actor isolated because `MIDI.start()` and the `Monitor` protocol are. `MIDI` delivers monitor events by
- posting to the main queue, so they are only processed while the main actor is free -- the waiting methods here suspend
- rather than block for that reason.
+ It is main-actor isolated because `MIDI.start()` and `MIDI.status` are. CoreMIDI delivers its client notifications on
+ the main run loop, and `status` is updated on the main queue, so the waiting methods here suspend rather than block.
  */
 @MainActor
 final class MIDIHarness {
@@ -29,23 +27,20 @@ final class MIDIHarness {
   var source1: MIDIEndpointRef = .init()
   var source2: MIDIEndpointRef = .init()
   let recorder = EventRecorder()
-  let monitor = TestMonitor()
 
   init() async {
     // Probe for virtual source support before any `MIDI` instance exists so the probe's temporary source does not
     // trigger connection updates within a test.
     _ = virtualSourcesAllowed
     createMIDIWithoutStarting()
-    await waitFor(.didUpdateConnections, timeout: .seconds(30), allowOverFulfillment: true) {
-      midi.start()
-    }
+    midi.start()
+    await waitUntil(timeout: .seconds(30)) { midi.status.isRunning }
   }
 
   isolated deinit {
     if client != .init() { MIDIClientDispose(client) }
     if midi != nil {
       midi.stop()
-      midi.monitor = nil
       midi.onEvent = nil
     }
   }
@@ -56,7 +51,6 @@ final class MIDIHarness {
       midi = nil
     }
     midi = MIDI(configuration: .init(clientName: clientName, uniqueId: uniqueId, midiProto: midiProto))
-    midi.monitor = monitor
     recorder.attach(to: midi)
   }
 
@@ -71,21 +65,18 @@ final class MIDIHarness {
   }
 
   /**
-   Install a monitor that watches for `expected`, run `body`, and then wait until the monitor sees the event. Records an
-   issue if the event does not arrive within `timeout`.
+   Start watching the connection events of `midi`, run `body`, and then wait until `expected` is seen. Records an issue
+   if the event does not arrive within `timeout`.
 
-   - parameter expected: the monitor event to wait for
+   - parameter expected: the connection event to wait for
    - parameter timeout: how long to wait for the event
-   - parameter allowOverFulfillment: if `false`, records an issue if the event was seen more than once by the time the
-   wait ends
    - parameter body: the action that should cause the event
    - returns: the value returned by `body`
    */
   @discardableResult
   func waitFor<T>(
-    _ expected: TestMonitor.ExpectationKind,
+    _ expected: MIDI.ConnectionEvent,
     timeout: Duration = .seconds(10),
-    allowOverFulfillment: Bool = false,
     fileID: String = #fileID,
     filePath: String = #filePath,
     line: Int = #line,
@@ -93,15 +84,13 @@ final class MIDIHarness {
     _ body: () -> T
   ) async -> T {
     let sourceLocation = SourceLocation(fileID: fileID, filePath: filePath, line: line, column: column)
-    let (fulfillments, continuation) = AsyncStream.makeStream(of: Void.self)
-    let monitor = TestMonitor(expected: expected) { continuation.yield() }
-    midi.monitor = monitor
+    let events = midi.connectionEvents()
     let value = body()
 
-    // Race the first fulfillment against the timeout.
-    let fulfilled = await withTaskGroup(of: Bool.self) { group in
+    // Race the expected event against the timeout.
+    let seen = await withTaskGroup(of: Bool.self) { group in
       group.addTask {
-        for await _ in fulfillments { return true }
+        for await event in events where event == expected { return true }
         return false
       }
       group.addTask {
@@ -113,14 +102,9 @@ final class MIDIHarness {
       return first
     }
 
-    if !fulfilled {
+    if !seen {
       Issue.record("Timed out after \(timeout) waiting for \(expected)", sourceLocation: sourceLocation)
-    } else if !allowOverFulfillment {
-      #expect(monitor.fulfillmentCount == 1, "\(expected) was seen more than once", sourceLocation: sourceLocation)
     }
-
-    // `MIDI` holds its monitor weakly, so keep this one alive until the wait is over.
-    withExtendedLifetime(monitor) {}
     return value
   }
 
@@ -163,10 +147,11 @@ private extension MIDIHarness {
     #expect(MIDIClientCreateWithBlock("TestSource" as CFString, &client, nil) == noErr)
   }
 
+  /// Create a virtual source and wait until `midi` has connected to it
   func createSource(name: String, uniqueId: MIDIUniqueID, midiProtocol: MIDIProtocolID) async -> MIDIEndpointRef {
     createClient()
     var source = MIDIEndpointRef()
-    await waitFor(.didUpdateConnections, timeout: .seconds(30), allowOverFulfillment: true) {
+    await waitFor(.connected(uniqueId), timeout: .seconds(30)) {
       #expect(MIDISourceCreateWithProtocol(client, name as CFString, midiProtocol, &source) == noErr)
       source.uniqueId = uniqueId
     }
@@ -187,7 +172,6 @@ extension MIDITestSuite {
 
   var uniqueId: MIDIUniqueID { harness.uniqueId }
   var recorder: EventRecorder { harness.recorder }
-  var monitor: TestMonitor { harness.monitor }
 
   var midi: MIDI! {
     get { harness.midi }
@@ -218,7 +202,7 @@ extension MIDITestSuite {
 
   @discardableResult
   func waitFor<T>(
-    _ expected: TestMonitor.ExpectationKind,
+    _ expected: MIDI.ConnectionEvent,
     timeout: Duration = .seconds(10),
     fileID: String = #fileID,
     filePath: String = #filePath,

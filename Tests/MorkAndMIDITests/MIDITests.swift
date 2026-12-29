@@ -35,9 +35,8 @@ extension CoreMIDITests {
     @Test func `Initial state after start`() async {
       midi.stop()
       #expect(!midi.isRunning)
-      await waitFor(.didCreateInputPort) {
-        midi.start()
-      }
+      midi.start()
+      #expect(midi.inputPort != MIDIPortRef())
       #expect(midi.channels.isEmpty)
       #expect(midi.groups.isEmpty)
       #expect(midi.isRunning)
@@ -46,8 +45,12 @@ extension CoreMIDITests {
     @Test func `Start stop start succeeds`() async {
       _ = midi.createClient()
       _ = midi.createInputPort()
-      await waitFor(.didStop) { midi.stop() }
-      await waitFor(.didStart) { midi.start() }
+      midi.stop()
+      #expect(!midi.isRunning)
+      await waitUntil(timeout: .seconds(5)) { !midi.status.isRunning }
+      #expect(midi.start())
+      #expect(midi.isRunning)
+      await waitUntil(timeout: .seconds(5)) { midi.status.isRunning }
     }
 
     @Test func `Creating client once`() {
@@ -104,7 +107,8 @@ extension CoreMIDITests {
       #expect(midi.channels != [:])
       #expect(midi.groups != [:])
 
-      await waitFor(.didStop) {
+      // Stopping drops every connection
+      await waitFor(.disconnected(outputUniqueId)) {
         midi.stop()
       }
 

@@ -14,8 +14,8 @@ Supports both MIDI v1 and MIDI v2 messaging with independent parsers.
 
 # Features
 
-This package basically sets up MIDI and connects to all available inputs it finds. Connection state can be monitored by
-installing a `Monitor` instance, and actual MIDI commands arrive as `MIDIEvent` values (see below).
+This package basically sets up MIDI and connects to all available inputs it finds. Connection state can be observed
+through `MIDI.status` and `MIDI.connectionEvents()`, and actual MIDI commands arrive as `MIDIEvent` values (see below).
 Everything else should be handled automatically by the package.
 
 # Limitations
@@ -31,7 +31,6 @@ a unique ID that will be assigned to the endpoints:
 
 ```swift
 let midi = MIDI(configuration: .init(clientName: "Na-Nu Na-Nu", uniqueId: 12_345, midiProto: .v2_0))
-midi.monitor = my_monitor
 midi.onEvent = { event in /* called on CoreMIDI's receive thread */ }
 midi.start()
 ```
@@ -40,7 +39,7 @@ The configuration also sets the quarantine period for new connections, the SysEx
 optional real-time event queue.
 
 Ideally, this `uniqueId` value will actually be unique to your MIDI network. However, there is no way to
-guarantee that so instead one should check `MIDI.ourUniqueId` once a `Monitor` receives `didInitialize`.
+guarantee that so instead one should check `MIDI.ourUniqueId` after `start()` returns.
 When there are no conflicts, this value will be the same as the one given in the `MIDI` constructor. If there was a
 conflict, it will be a value provided by the system.
 
@@ -110,21 +109,36 @@ supported and are ignored.
 # Connectivity
 
 The `MIDI` class listens for changes to the MIDI nework and creates / destroys connections to external devices when necessary.
-The `Monitor` protocol has methods you can implement to be notified when connections and/or devices change, including when
-the MIDI channel or group being used by an external device changes. To control which devices are connected to, set
-`MIDI.connectionFilter`:
+To control which devices are connected to, set `MIDI.connectionFilter`:
 
 ```swift
 midi.connectionFilter = { uniqueId in allowedDevices.contains(uniqueId) }
 ```
 
-For SwiftUI, `MIDI.status` is an `@Observable` object with the current `activeConnections`, `channels`, and `groups`:
+For SwiftUI, `MIDI.status` is an `@Observable` object with the current state: `isRunning`, the known `sources` (each
+with its name, whether it is connected, and the last channel and group seen from it), plus `activeConnections`,
+`channels`, and `groups`:
 
 ```swift
 struct ConnectionsView: View {
   let midi: MIDI
   var body: some View {
-    Text("\(midi.status.activeConnections.count) connected")
+    List(midi.status.sources, id: \.uniqueId) { source in
+      Text("\(source.displayName) \(source.connected ? "connected" : "")")
+    }
+  }
+}
+```
+
+To react to each change as it happens, iterate `MIDI.connectionEvents()`. Each call returns a new stream of
+`.connected`, `.disconnected`, and `.activity` (the channel or group used by a device changed) events:
+
+```swift
+for await event in midi.connectionEvents() {
+  switch event {
+  case .connected(let uniqueId): print("connected to \(uniqueId)")
+  case .disconnected(let uniqueId): print("lost \(uniqueId)")
+  case let .activity(uniqueId, group, channel): print("\(uniqueId) now on group \(group) channel \(channel)")
   }
 }
 ```
@@ -139,8 +153,7 @@ The package builds in Swift 6 language mode with complete strict concurrency che
   `OSAllocatedUnfairLock`), keep the work short, and never block.
 * `MIDI.eventQueue` takes no locks and never allocates on the consumer side, so it is safe to drain from an audio
   render callback. Only one thread at a time may consume from it.
-* `Monitor` is a `@MainActor` protocol. Events are delivered asynchronously on the main actor in the order they occurred,
-  so a monitor can update UI state directly with no locking.
+* `MIDI.connectionEvents()` streams may be consumed from any task; events arrive in the order they occurred.
 * `MIDI.status` is updated on the main actor; `MIDI.channels`, `MIDI.groups`, and `MIDI.activeConnections` are
   thread-safe snapshots that can be read from anywhere.
 * `MIDI.connectionFilter` is called on an internal queue and must be `@Sendable`.

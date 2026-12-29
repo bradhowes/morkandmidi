@@ -7,7 +7,9 @@ import os
 final class MIDI1Parser: Sendable {
   private let noConsumers: Int  = -2
   private let allChannels: Int  = -1
-  private let midi: MIDI
+  /// The owner of the parser. Unowned because `MIDI` holds its parsers, so a strong reference would keep a `MIDI`
+  /// instance alive for as long as it has connections. A parser is only used while its `MIDI` instance is alive.
+  private unowned let midi: MIDI
 
   /// SysEx collection state. There is one parser per connection, and CoreMIDI delivers a connection's packets
   /// serially, so the lock is never contended -- it exists to satisfy `Sendable`. The state is moved out of the lock
