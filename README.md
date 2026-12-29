@@ -159,7 +159,11 @@ for await event in midi.connectionEvents() {
 
 The package builds in Swift 6 language mode with complete strict concurrency checking, and requires iOS 18 / macOS 15.
 
-* `MIDI` is `Sendable` and may be used from any thread. Only `start()` must be called on the main actor.
+* `MIDI` is `Sendable` and may be used from any thread. Only `start()` must be called on the main actor, because it
+  creates the CoreMIDI client: CoreMIDI delivers its notifications -- sources appearing and disappearing -- on the run
+  loop of the thread that created the first client in the process. Created on a thread whose run loop never runs, such
+  as one used by Swift concurrency, the client would never hear about new sources, and the `MIDI` instance would only
+  ever connect to the sources that existed when `start()` was called.
 * `MIDI.onEvent` is called directly on CoreMIDI's high-priority receive thread, so MIDI messages arrive with as
   little latency as possible. The closure is therefore `@Sendable`: protect any mutable state (for example with
   `OSAllocatedUnfairLock`), keep the work short, and never block.

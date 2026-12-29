@@ -17,7 +17,8 @@ import os
 
  Threading model:
 
- - `MIDI` is `Sendable` and may be used from any thread. Only `start()` is restricted to the main actor.
+ - `MIDI` is `Sendable` and may be used from any thread. Only `start()` is restricted to the main actor; see `start()`
+   for why.
  - `status` is an `@Observable` main-actor mirror of the connection state that is suitable for driving UI.
  - `connectionEvents(bufferingPolicy:)` streams connection changes, in the order they occurred, to any task.
  */
@@ -450,6 +451,12 @@ extension MIDI {
 
   /**
    Begin MIDI processing: create the MIDI client and the input port, and connect to the available sources.
+
+   This must run on the main actor because it creates the CoreMIDI client. CoreMIDI delivers client notifications --
+   such as sources appearing and disappearing -- on the run loop of the thread that created the first client in the
+   process (see `MIDIClientCreate`). A client created on a thread whose run loop never runs, such as a Swift concurrency
+   thread, would never be told about new sources, and the instance would silently stay connected to only the sources
+   that existed at start. The main run loop always runs, so the main actor guarantees the notifications arrive.
 
    - throws: `MIDIError.alreadyRunning` if already running, `MIDIError.clientCreationFailed` or
    `MIDIError.inputPortCreationFailed` if CoreMIDI fails
