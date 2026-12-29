@@ -5,8 +5,6 @@ import os
 
 /// Legacy parser for MIDI 1.0 messages.
 final class MIDI1Parser: Sendable {
-  private let noConsumers: Int  = -2
-  private let allChannels: Int  = -1
   /// The owner of the parser. Unowned because `MIDI` holds its parsers, so a strong reference would keep a `MIDI`
   /// instance alive for as long as it has connections. A parser is only used while its `MIDI` instance is alive.
   private unowned let midi: MIDI
@@ -185,11 +183,11 @@ extension MIDI1Parser {
 
   private func acceptsCommand(packet: Packet, status: UInt8, command: MIDI1Parser.MsgKind) -> Bool {
     guard command.hasChannel else { return true }
-    let receiverChannel = packet.context.hasConsumers ? packet.context.channelFilter : noConsumers
-    let packetChannel = Int(status & 0x0F)
-    midi.updateEndpointInfo(uniqueId: packet.source, group: -1, channel: packetChannel)
-    log.debug("message: \(command.rawValue) packetChannel: \(packetChannel)")
-    return receiverChannel == allChannels || receiverChannel == packetChannel
+    let packetChannel = UInt4(truncatingIfNeeded: status)
+    midi.updateEndpointInfo(uniqueId: packet.source, group: nil, channel: packetChannel)
+    log.debug("message: \(command.rawValue) packetChannel: \(packetChannel.value)")
+    guard packet.context.hasConsumers else { return false }
+    return packet.context.channelFilter.map { $0 == packetChannel } ?? true
   }
 
   // swiftlint:disable cyclomatic_complexity

@@ -22,7 +22,7 @@ struct MIDI1ParserTests {
 
   /// Send the given bytes as a single MIDIPacket. Each call creates a new packet. A MIDIPacket holds at most
   /// `UInt16.max` bytes -- use `sendSysEx` to send larger SysEx payloads over multiple packets.
-  func sendMessage(bytes: [UInt8], channel: Int = -1, timestamp: MIDITimeStamp = 0) {
+  func sendMessage(bytes: [UInt8], channel: UInt4? = nil, timestamp: MIDITimeStamp = 0) {
     guard bytes.count <= Int(UInt16.max) else {
       Issue.record("MIDIPacket cannot hold \(bytes.count) bytes -- use sendSysEx")
       return
@@ -106,14 +106,14 @@ struct MIDI1ParserTests {
   }
 
   @Test func `Parser ignores empty packets`() {
-    sendMessage(bytes: [], channel: -1)
+    sendMessage(bytes: [], channel: nil)
     #expect(recorder.messages.isEmpty)
   }
 
   @Test func `Parser ignores SysEx`() {
     var zeros = [UInt8](repeating: 0, count: 64)
     zeros[0] = 0xF0
-    sendMessage(bytes: zeros, channel: -1)
+    sendMessage(bytes: zeros, channel: nil)
     #expect(recorder.messages.isEmpty)
     // No EOX, so the SysEx message continues in the next packet
     #expect(parser.isInSysEx)
@@ -294,6 +294,8 @@ struct MIDI1ParserTests {
     #expect(recorder.messages.isEmpty)
     // The endpoint info is still tracked
     #expect(midi.channels[sourceUniqueId] == 1)
+    // MIDI 1.0 byte streams have no group
+    #expect(midi.groups[sourceUniqueId] == nil)
   }
 
   @Test func `All messages`() {

@@ -7,9 +7,6 @@ import os
  Parser of Universal MIDI Packet (v2 of MIDI spec)
  */
 public struct MIDI2Parser: Sendable {
-  private let allChannelGroupFilter = -1
-  private let neverChannelGroupFilter = -2
-
   // From M2-104-UM Universal MIDI Packet (UMP) Format and MIDI 2.0 Protocol Appendix G
   enum UniversalMessageType: UInt8 {
     case utility = 0
@@ -160,22 +157,20 @@ extension MIDI2Parser {
   func parse(source: MIDIUniqueID, timestamp: MIDITimeStamp, words: MIDIEventPacket.WordCollection) {
     let context = midi.receiveContext
     let hasConsumers = context.hasConsumers
-    let receiverGroup = hasConsumers ? context.groupFilter : neverChannelGroupFilter
-    let receiverChannel = hasConsumers ? context.channelFilter : neverChannelGroupFilter
     let midiSource = MIDISource(uniqueID: source)
 
-    /// - returns: true if the group of the message passes the group filter
+    /// - returns: true if there are consumers and the group of the message passes the group filter
     func acceptsGroup(_ word: UInt32) -> Bool {
-      receiverGroup == allChannelGroupFilter || receiverGroup == Int(word.byte0.lowNibble)
+      guard hasConsumers else { return false }
+      return context.groupFilter.map { $0 == UInt4(truncatingIfNeeded: word.byte0) } ?? true
     }
 
     /// Records the group/channel seen from the source, and returns true if the message passes both the group and
     /// channel filters. Only use for channel voice messages (MT 2 and MT 4) where byte 1 holds the channel.
     func acceptsChannelMessage(_ word: UInt32) -> Bool {
-      let messageGroup = Int(word.byte0.lowNibble)
-      let messageChannel = Int(word.byte1.lowNibble)
-      midi.updateEndpointInfo(uniqueId: source, group: messageGroup, channel: messageChannel)
-      return acceptsGroup(word) && (receiverChannel == allChannelGroupFilter || receiverChannel == messageChannel)
+      let messageChannel = UInt4(truncatingIfNeeded: word.byte1)
+      midi.updateEndpointInfo(uniqueId: source, group: .init(truncatingIfNeeded: word.byte0), channel: messageChannel)
+      return acceptsGroup(word) && (context.channelFilter.map { $0 == messageChannel } ?? true)
     }
 
     /// Deliver a message, taking the group from the first word of the UMP message that carried it
@@ -226,7 +221,7 @@ extension MIDI2Parser {
       case .systemCommonAndRealTime:
         // System messages have a group but no channel. They are subject to the group filter only, and they do not
         // update the endpoint info since there is no channel to report.
-        if hasConsumers, acceptsGroup(word0) {
+        if acceptsGroup(word0) {
           deliver(systemCommonAndRealTimeMessage(word0), word0: word0)
         }
       case .midi1ChannelVoice:
@@ -239,7 +234,7 @@ extension MIDI2Parser {
         let word1 = words[words.index(after: index)]
         let group = Int(word0.byte0.lowNibble)
         let message = processSysEx7(data1: word0, data2: word1, buffer: &sysExBuffers[group],
-                                    wanted: hasConsumers && acceptsGroup(word0))
+                                    wanted: acceptsGroup(word0))
         deliver(message, word0: word0)
       case .midi2ChannelVoice:
         if acceptsChannelMessage(word0) {
@@ -252,7 +247,7 @@ extension MIDI2Parser {
         let word2 = words[words.index(index, offsetBy: 2)]
         let word3 = words[words.index(index, offsetBy: 3)]
         let message = processSysEx8(words: (word0, word1, word2, word3), pool: &sysEx8Pool,
-                                    wanted: hasConsumers && acceptsGroup(word0))
+                                    wanted: acceptsGroup(word0))
         deliver(message, word0: word0)
       }
     }

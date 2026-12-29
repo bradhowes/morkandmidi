@@ -21,14 +21,14 @@ public final class MIDIStatus {
   /// The unique IDs of the source endpoints that are connected to the input port.
   public private(set) var activeConnections = Set<MIDIUniqueID>()
   /// The last channel found in a MIDI message from each endpoint.
-  public private(set) var channels = [MIDIUniqueID: Int]()
+  public private(set) var channels = [MIDIUniqueID: UInt4]()
   /// The last MIDI v2 group found in a MIDI message from each endpoint.
-  public private(set) var groups = [MIDIUniqueID: Int]()
+  public private(set) var groups = [MIDIUniqueID: UInt4]()
 
   nonisolated init() {}
 
-  func update(isRunning: Bool, activeConnections: Set<MIDIUniqueID>, channels: [MIDIUniqueID: Int],
-              groups: [MIDIUniqueID: Int], sources: [MIDI.SourceConnectionState]) {
+  func update(isRunning: Bool, activeConnections: Set<MIDIUniqueID>, channels: [MIDIUniqueID: UInt4],
+              groups: [MIDIUniqueID: UInt4], sources: [MIDI.SourceConnectionState]) {
     if self.isRunning != isRunning { self.isRunning = isRunning }
     if self.activeConnections != activeConnections { self.activeConnections = activeConnections }
     if self.channels != channels { self.channels = channels }

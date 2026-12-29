@@ -119,6 +119,24 @@ extension CoreMIDITests {
       #expect(events == expected)
     }
 
+    @Test func `Activity without a group`() async {
+      let stream = midi.connectionEvents()
+      let source: MIDIUniqueID = 5_551_215
+
+      midi.updateEndpointInfo(uniqueId: source, group: 2, channel: 3)
+      midi.updateEndpointInfo(uniqueId: source, group: nil, channel: 3)
+      midi.updateEndpointInfo(uniqueId: source, group: nil, channel: 3)
+
+      let events = await collect(stream, count: 2)
+      let expected: [MIDI.ConnectionEvent] = [
+        .activity(source, group: 2, channel: 3),
+        .activity(source, group: nil, channel: 3)
+      ]
+      #expect(events == expected)
+      #expect(midi.groups[source] == nil)
+      #expect(midi.channels[source] == 3)
+    }
+
     @Test func `Each connection event stream is independent`() async {
       let first = midi.connectionEvents()
       let second = midi.connectionEvents()

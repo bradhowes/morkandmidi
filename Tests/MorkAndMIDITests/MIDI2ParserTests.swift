@@ -178,6 +178,19 @@ struct MIDI2ParserTests {
     #expect(recorder.messages == [.noteOff1(1, 1, 2)])
   }
 
+  @Test func `Clearing filters accepts all messages`() {
+    midi.channelFilter = 1
+    midi.groupFilter = 1
+    midi.channelFilter = nil
+    midi.groupFilter = nil
+    packetBuilder.append(UInt32(0x21_81_01_02))
+    packetBuilder.append(UInt32(0x22_92_01_02))
+    packetBuilder.withUnsafePointer { pointer in
+      parser.parse(source: 456, timestamp: 0, words: pointer.words())
+    }
+    #expect(recorder.messages == [.noteOff1(1, 1, 2), .noteOn1(2, 1, 2)])
+  }
+
   @Test func `Parsing MIDI 1 system messages`() {
     packetBuilder.append(UInt32(0x10_F1_01_02))
     packetBuilder.append(UInt32(0x10_F2_03_04))

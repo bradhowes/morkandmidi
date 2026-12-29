@@ -89,7 +89,9 @@ for await event in midi.events() {
 }
 ```
 
-Use `MIDI.channelFilter` and `MIDI.groupFilter` to limit the messages delivered (-1, the default, accepts everything).
+Use `MIDI.channelFilter` and `MIDI.groupFilter` to limit the messages delivered to one channel or UMP group (`nil`,
+the default, accepts everything). Messages from MIDI 1.0 byte streams have no group, so the group filter does not apply
+to them.
 
 ## System Exclusive (SysEx)
 
@@ -131,14 +133,15 @@ struct ConnectionsView: View {
 ```
 
 To react to each change as it happens, iterate `MIDI.connectionEvents()`. Each call returns a new stream of
-`.connected`, `.disconnected`, and `.activity` (the channel or group used by a device changed) events:
+`.connected`, `.disconnected`, and `.activity` (the channel or group used by a device changed) events. Channels and
+groups are `UInt4` values; the group is `nil` for messages from MIDI 1.0 byte streams, which have no group:
 
 ```swift
 for await event in midi.connectionEvents() {
   switch event {
   case .connected(let uniqueId): print("connected to \(uniqueId)")
   case .disconnected(let uniqueId): print("lost \(uniqueId)")
-  case let .activity(uniqueId, group, channel): print("\(uniqueId) now on group \(group) channel \(channel)")
+  case let .activity(uniqueId, group, channel): print("\(uniqueId) now on group \(group?.description ?? "-") channel \(channel)")
   }
 }
 ```

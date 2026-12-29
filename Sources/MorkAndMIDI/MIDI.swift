@@ -79,9 +79,10 @@ public final class MIDI: Sendable {
   /// shortly after the state changes.
   public let status: MIDIStatus
   /// Snapshot of the last channel found in a MIDI message from each endpoint
-  public var channels: [MIDIUniqueID: Int] { state.withLock { $0.channels } }
-  /// Snapshot of the last MIDI v2 group found in a MIDI message from each endpoint
-  public var groups: [MIDIUniqueID: Int] { state.withLock { $0.groups } }
+  public var channels: [MIDIUniqueID: UInt4] { state.withLock { $0.channels } }
+  /// Snapshot of the last UMP group found in a MIDI message from each endpoint. There is no entry for an endpoint whose
+  /// last message came from a MIDI 1.0 byte stream, which has no group.
+  public var groups: [MIDIUniqueID: UInt4] { state.withLock { $0.groups } }
   /// Snapshot of the unique IDs of the endpoints that are connected to our input port.
   public var activeConnections: Set<MIDIUniqueID> { state.withLock { $0.activeConnections } }
 
@@ -116,16 +117,16 @@ public final class MIDI: Sendable {
   public var inputPort: MIDIPortRef { state.withLock { $0.inputPort } }
   public var ourUniqueId: MIDIUniqueID { state.withLock { $0.ourUniqueId } }
 
-  /// The channel that channel messages must be on to be delivered. A value of -1 (the default) accepts messages from
-  /// all channels.
-  public var channelFilter: Int {
+  /// The channel that channel messages must be on to be delivered. When nil (the default), messages from all channels
+  /// are delivered.
+  public var channelFilter: UInt4? {
     get { state.withLock { $0.channelFilter } }
     set { state.withLock { $0.channelFilter = newValue } }
   }
 
-  /// The MIDI v2 group that messages must be in to be delivered. A value of -1 (the default) accepts messages from all
-  /// groups.
-  public var groupFilter: Int {
+  /// The UMP group that messages must be in to be delivered. When nil (the default), messages from all groups are
+  /// delivered. Messages from MIDI 1.0 byte streams have no group, so they are not affected by this filter.
+  public var groupFilter: UInt4? {
     get { state.withLock { $0.groupFilter } }
     set { state.withLock { $0.groupFilter = newValue } }
   }
@@ -170,9 +171,9 @@ public final class MIDI: Sendable {
     /// disappeared, `disconnect(from:)` was called, or the `MIDI` instance stopped
     case disconnected(MIDIUniqueID)
     /// The group or channel found in messages from the source endpoint with the given unique ID changed. This is not
-    /// sent for every message, only when the values differ from the last ones seen. `group` is -1 for messages from
+    /// sent for every message, only when the values differ from the last ones seen. `group` is nil for messages from
     /// MIDI 1.0 byte streams, which have no group.
-    case activity(MIDIUniqueID, group: Int, channel: Int)
+    case activity(MIDIUniqueID, group: UInt4?, channel: UInt4)
   }
 
   /**
@@ -250,8 +251,8 @@ public final class MIDI: Sendable {
     let onEvent: (@Sendable (MIDIEvent) -> Void)?
     let eventQueue: MIDIEventQueue?
     let streams: [StreamEntry<MIDIEvent>]
-    let channelFilter: Int
-    let groupFilter: Int
+    let channelFilter: UInt4?
+    let groupFilter: UInt4?
 
     /// True if there is anything to deliver events to. When false, parsers only track state.
     var hasConsumers: Bool { onEvent != nil || eventQueue != nil || !streams.isEmpty }
@@ -268,16 +269,16 @@ public final class MIDI: Sendable {
 
   /// All mutable state of a MIDI instance. Only accessed while holding the `state` lock.
   struct State: Sendable {
-    var channels = [MIDIUniqueID: Int]()
-    var groups = [MIDIUniqueID: Int]()
+    var channels = [MIDIUniqueID: UInt4]()
+    var groups = [MIDIUniqueID: UInt4]()
     var activeConnections = Set<MIDIUniqueID>()
     var connectionState = [MIDIEndpointRef: ConnectionState]()
     var client: MIDIClientRef = .init()
     var inputPort: MIDIPortRef = .init()
     var ourUniqueId: MIDIUniqueID
     var enableNetworkConnections = true
-    var channelFilter = -1
-    var groupFilter = -1
+    var channelFilter: UInt4?
+    var groupFilter: UInt4?
     var connectionFilter: (@Sendable (MIDIUniqueID) -> Bool)?
     var statusUpdatePending = false
     var onEvent: (@Sendable (MIDIEvent) -> Void)?
@@ -297,11 +298,13 @@ public final class MIDI: Sendable {
     /// True if connected to it and able to receive MIDI commands from endpoint
     public let connected: Bool
     /// Last seen channel in a MIDI message from this device
-    public let channel: Int?
-    /// Last seen group in a MIDI message from this device
-    public let group: Int?
+    public let channel: UInt4?
+    /// Last seen group in a MIDI message from this device; nil if there is none or if the last message came from a
+    /// MIDI 1.0 byte stream
+    public let group: UInt4?
 
-    public init(uniqueId: MIDIUniqueID, displayName: String, connected: Bool, channel: Int? = nil, group: Int? = nil) {
+    public init(uniqueId: MIDIUniqueID, displayName: String, connected: Bool, channel: UInt4? = nil,
+                group: UInt4? = nil) {
       self.uniqueId = uniqueId
       self.displayName = displayName
       self.connected = connected
@@ -487,10 +490,10 @@ extension MIDI {
    currenty being sent from a connection. An `activity` connection event is only sent when the values change.
 
    - parameter uniqueId: the uniqueId of the endpoints
-   - parameter group: the group number
+   - parameter group: the group number, or nil for a message from a MIDI 1.0 byte stream
    - parameter channel: the channel number
    */
-  public func updateEndpointInfo(uniqueId: MIDIUniqueID, group: Int, channel: Int) {
+  public func updateEndpointInfo(uniqueId: MIDIUniqueID, group: UInt4?, channel: UInt4) {
     let changed = state.withLock { state in
       guard state.groups[uniqueId] != group || state.channels[uniqueId] != channel else { return false }
       state.groups[uniqueId] = group
@@ -499,7 +502,9 @@ extension MIDI {
     }
     guard changed else { return }
 
-    log.debug("updateEndpointInfo - uniqueId: \(uniqueId.asHex) group: \(group) channel: \(channel)")
+    log.debug(
+      "updateEndpointInfo - uniqueId: \(uniqueId.asHex) group: \(String(describing: group)) channel: \(channel.value)"
+    )
     scheduleStatusUpdate()
     emit(.activity(uniqueId, group: group, channel: channel))
   }
