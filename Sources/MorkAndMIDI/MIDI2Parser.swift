@@ -114,7 +114,7 @@ public struct MIDI2Parser: Sendable {
 
   /// SysEx collection state, one per group. There is one parser per connection, and CoreMIDI delivers a connection's
   /// packets serially, so the lock is never contended -- it exists to satisfy `Sendable`. The buffers are moved out of
-  /// the lock while a packet is processed, so the lock is never held while calling the receiver.
+  /// the lock while a packet is processed, so the lock is never held while delivering events.
   private let sysExBuffers: OSAllocatedUnfairLock<[SysExBuffer]>
 
   /// SysEx8 collection state. Handled the same way as `sysExBuffers`.
@@ -124,10 +124,11 @@ public struct MIDI2Parser: Sendable {
     self.midi = midi
     // Allocate a SysEx buffer for each group up front so that collecting a payload does not allocate on CoreMIDI's
     // thread. UMP allows SysEx messages on different groups to be interleaved.
-    let maxSize = midi.maxSysExSize
+    let maxSize = midi.configuration.maxSysExSize
     self.sysExBuffers = .init(initialState: (0..<16).map { _ in SysExBuffer.allocate(maxSize: maxSize) })
     // Likewise for SysEx8 payloads, but from a fixed pool since there may be up to 256 interleaved payloads per group.
-    self.sysEx8Pool = .init(initialState: .allocate(poolSize: midi.maxSysEx8PoolSize, maxBufferSize: maxSize))
+    self.sysEx8Pool = .init(initialState: .allocate(poolSize: midi.configuration.maxSysEx8PoolSize,
+                                                    maxBufferSize: maxSize))
   }
 
   /// - returns: true if the last packet processed ended inside a SysEx message for the given group (visible for
@@ -145,33 +146,41 @@ public struct MIDI2Parser: Sendable {
 
 // swiftlint:disable cyclomatic_complexity
 
-public extension MIDI2Parser {
+extension MIDI2Parser {
 
   /**
-   Extract MIDI messages from the words of a Universal MIDI Packet and dispatch them to the receiver
+   Extract MIDI messages from the words of a Universal MIDI Packet and deliver them as `MIDIEvent` values.
 
    - parameter source: the unique ID of the MIDI endpoint that sent the messages
+   - parameter timestamp: the timestamp of the packet
    - parameter words: the 32-bit words of the UMP event packet
    */
-  func parse(source: MIDIUniqueID, words: MIDIEventPacket.WordCollection) {
+  func parse(source: MIDIUniqueID, timestamp: MIDITimeStamp, words: MIDIEventPacket.WordCollection) {
     let context = midi.receiveContext
-    let receiver = context.receiver
-    let receiverGroup = receiver == nil ? neverChannelGroupFilter : context.groupFilter
-    let receiverChannel = receiver == nil ? neverChannelGroupFilter : context.channelFilter
+    let hasConsumers = context.hasConsumers
+    let receiverGroup = hasConsumers ? context.groupFilter : neverChannelGroupFilter
+    let receiverChannel = hasConsumers ? context.channelFilter : neverChannelGroupFilter
+    let midiSource = MIDISource(uniqueID: source)
 
     /// - returns: true if the group of the message passes the group filter
     func acceptsGroup(_ word: UInt32) -> Bool {
       receiverGroup == allChannelGroupFilter || receiverGroup == Int(word.byte0.lowNibble)
     }
 
-    /// Records the group/channel seen from the source, and returns the receiver if the message passes both the group
-    /// and channel filters. Only use for channel voice messages (MT 2 and MT 4) where byte 1 holds the channel.
-    func acceptsChannelMessage(_ word: UInt32) -> Receiver? {
+    /// Records the group/channel seen from the source, and returns true if the message passes both the group and
+    /// channel filters. Only use for channel voice messages (MT 2 and MT 4) where byte 1 holds the channel.
+    func acceptsChannelMessage(_ word: UInt32) -> Bool {
       let messageGroup = Int(word.byte0.lowNibble)
       let messageChannel = Int(word.byte1.lowNibble)
       midi.updateEndpointInfo(uniqueId: source, group: messageGroup, channel: messageChannel)
-      return (acceptsGroup(word) &&
-              (receiverChannel == allChannelGroupFilter || receiverChannel == messageChannel)) ? receiver : nil
+      return acceptsGroup(word) && (receiverChannel == allChannelGroupFilter || receiverChannel == messageChannel)
+    }
+
+    /// Deliver a message, taking the group from the first word of the UMP message that carried it
+    func deliver(_ message: MIDIMessage?, word0: UInt32) {
+      guard let message else { return }
+      context.deliver(.init(source: midiSource, timestamp: timestamp,
+                            group: .init(truncatingIfNeeded: word0.byte0.lowNibble), message: message))
     }
 
     // Move the SysEx buffers out of the lock (leaving an empty placeholder) so they stay uniquely referenced, and put
@@ -215,39 +224,40 @@ public extension MIDI2Parser {
       case .systemCommonAndRealTime:
         // System messages have a group but no channel. They are subject to the group filter only, and they do not
         // update the endpoint info since there is no channel to report.
-        if let receiver, acceptsGroup(word0) {
-          dispatchSystemCommandAndRealTime(receiver: receiver, source: source, data: word0)
+        if hasConsumers, acceptsGroup(word0) {
+          deliver(systemCommonAndRealTimeMessage(word0), word0: word0)
         }
       case .midi1ChannelVoice:
-        if let receiver = acceptsChannelMessage(word0) {
-          dispatchMIDI1Message(receiver: receiver, source: source, data: word0)
+        if acceptsChannelMessage(word0) {
+          deliver(midi1ChannelVoiceMessage(word0), word0: word0)
         }
       case .data64bit:
-        // SysEx payloads are collected even without a receiver (or if filtered out) so that the SysEx state stays
-        // consistent if the receiver or filter changes in the middle of a SysEx message.
+        // SysEx payloads are collected even without consumers (or if filtered out) so that the SysEx state stays
+        // consistent if the consumers or filter change in the middle of a SysEx message.
         let word1 = words[words.index(after: index)]
         let group = Int(word0.byte0.lowNibble)
-        processSysEx7(source: source, data1: word0, data2: word1, buffer: &sysExBuffers[group],
-                      receiver: acceptsGroup(word0) ? receiver : nil)
+        let message = processSysEx7(data1: word0, data2: word1, buffer: &sysExBuffers[group],
+                                    wanted: hasConsumers && acceptsGroup(word0))
+        deliver(message, word0: word0)
       case .midi2ChannelVoice:
-        if let receiver = acceptsChannelMessage(word0) {
+        if acceptsChannelMessage(word0) {
           let word1 = words[words.index(after: index)]
-          dispatchMIDI2Message(receiver: receiver, source: source, data1: word0, data2: word1)
+          deliver(midi2ChannelVoiceMessage(word0, word1), word0: word0)
         }
       case .data128bit:
-        // Like SysEx7 payloads, SysEx8 payloads are collected even without a receiver (or if filtered out).
+        // Like SysEx7 payloads, SysEx8 payloads are collected even without consumers (or if filtered out).
         let word1 = words[words.index(index, offsetBy: 1)]
         let word2 = words[words.index(index, offsetBy: 2)]
         let word3 = words[words.index(index, offsetBy: 3)]
-        processSysEx8(source: source, words: (word0, word1, word2, word3), pool: &sysEx8Pool,
-                      receiver: acceptsGroup(word0) ? receiver : nil)
+        let message = processSysEx8(words: (word0, word1, word2, word3), pool: &sysEx8Pool,
+                                    wanted: hasConsumers && acceptsGroup(word0))
+        deliver(message, word0: word0)
       }
     }
   }
 }
 
-private extension MIDI2Parser {
-  func toMidi1Word(value: UInt32) -> UInt16 { UInt16(value.byte3) << 7 + UInt16(value.byte2) }
+extension MIDI2Parser {
 
   // swiftlint:disable function_body_length
 
@@ -255,20 +265,19 @@ private extension MIDI2Parser {
    Process a Data 128-bit (MT 5) message. SysEx8 messages carry a stream ID and up to 13 bytes of an 8-bit SysEx
    payload. As with SysEx7, a payload arrives either in a single "complete" message, or as a "start" message followed by
    zero or more "continue" messages and an "end" message. Payloads are identified by their group and stream ID, and
-   each is collected in a buffer from a fixed pool. When the payload is complete, it is sent to the receiver unless it
-   is invalid (larger than `MIDI.maxSysExSize` bytes, or containing a message with an invalid byte count), in which
-   case it is dropped. A payload that starts when all buffers of the pool are in use is dropped.
+   each is collected in a buffer from a fixed pool. When the payload is complete, it is returned unless it is invalid
+   (larger than `maxSysExSize` bytes, or containing a message with an invalid byte count), in which case it is dropped.
+   A payload that starts when all buffers of the pool are in use is dropped.
 
    Mixed Data Set messages are not supported and are skipped.
 
-   - parameter source: the unique ID of the MIDI endpoint that sent the message
    - parameter words: the four words of the message
    - parameter pool: the pool of SysEx8 buffers
-   - parameter receiver: the receiver to deliver a complete payload to, or nil if there is none or the group is
-   filtered out
+   - parameter wanted: true if a complete payload should be returned
+   - returns: the complete SysEx8 message, or nil if the payload is not complete, is invalid, or is not wanted
    */
-  func processSysEx8(source: MIDIUniqueID, words: (UInt32, UInt32, UInt32, UInt32), pool: inout SysEx8Pool,
-                     receiver: Receiver?) {
+  private func processSysEx8(words: (UInt32, UInt32, UInt32, UInt32), pool: inout SysEx8Pool,
+                             wanted: Bool) -> MIDIMessage? {
     let group = words.0.byte0.lowNibble
     // The byte count includes the stream ID
     let byteCount = Int(words.0.byte1.lowNibble)
@@ -277,18 +286,18 @@ private extension MIDI2Parser {
 
     guard let status = SysEx8Status(rawValue: words.0.byte1.highNibble) else {
       log.error("invalid SysEx8 status - \(words.0)")
-      return
+      return nil
     }
 
     let slot: Int
     switch status {
     case .mixedDataSetHeader, .mixedDataSetPayload:
       log.debug("skipping Mixed Data Set message")
-      return
+      return nil
     case .complete, .start:
       guard let claimed = pool.claim(key) else {
         log.info("dropping SysEx8 payload on group \(group) stream \(stream) -- all \(pool.size) buffers in use")
-        return
+        return nil
       }
       if pool.buffers[claimed].active {
         log.info("dropping SysEx8 payload of \(pool.buffers[claimed].bytes.count) bytes on group \(group) stream " +
@@ -300,7 +309,7 @@ private extension MIDI2Parser {
       guard let found = pool.slot(for: key) else {
         log.info("ignoring SysEx8 \(status == .end ? "end" : "continue") on group \(group) stream \(stream) " +
                  "without a start")
-        return
+        return nil
       }
       slot = found
     }
@@ -322,15 +331,17 @@ private extension MIDI2Parser {
       }
     }
 
-    guard status == .complete || status == .end else { return }
+    guard status == .complete || status == .end else { return nil }
 
+    var message: MIDIMessage?
     if pool.buffers[slot].invalid {
       log.info("dropping invalid SysEx8 payload on group \(group) stream \(stream)")
-    } else {
+    } else if wanted {
       log.debug("SysEx8 - \(pool.buffers[slot].bytes.count) bytes on group \(group) stream \(stream)")
-      receiver?.systemExclusive8(source: source, data: pool.buffers[slot].bytes, streamId: stream, group: group)
+      message = .systemExclusive8(streamID: stream, data: pool.buffers[slot].payloadCopy)
     }
     pool.release(slot)
+    return message
   }
 
   // swiftlint:enable function_body_length
@@ -338,23 +349,21 @@ private extension MIDI2Parser {
   /**
    Process a Data 64-bit (MT 3) message that carries up to 6 bytes of a 7-bit SysEx payload. A payload arrives either in
    a single "complete" message, or as a "start" message followed by zero or more "continue" messages and an "end"
-   message. When the payload is complete, it is sent to the receiver unless it is invalid (larger than
-   `MIDI.maxSysExSize` bytes, or containing a message with an invalid byte count), in which case it is dropped.
+   message. When the payload is complete, it is returned unless it is invalid (larger than `maxSysExSize` bytes, or
+   containing a message with an invalid byte count), in which case it is dropped.
 
-   - parameter source: the unique ID of the MIDI endpoint that sent the message
    - parameter data1: the first word of the message
    - parameter data2: the second word of the message
    - parameter buffer: the SysEx buffer for the message's group
-   - parameter receiver: the receiver to deliver a complete payload to, or nil if there is none or the group is
-   filtered out
+   - parameter wanted: true if a complete payload should be returned
+   - returns: the complete SysEx message, or nil if the payload is not complete, is invalid, or is not wanted
    */
-  func processSysEx7(source: MIDIUniqueID, data1: UInt32, data2: UInt32, buffer: inout SysExBuffer,
-                     receiver: Receiver?) {
+  private func processSysEx7(data1: UInt32, data2: UInt32, buffer: inout SysExBuffer, wanted: Bool) -> MIDIMessage? {
     let group = data1.byte0.lowNibble
     let byteCount = Int(data1.byte1.lowNibble)
     guard let status = SysEx7Status(rawValue: data1.byte1.highNibble) else {
       log.error("invalid SysEx7 status - \(data1)")
-      return
+      return nil
     }
 
     switch status {
@@ -366,7 +375,7 @@ private extension MIDI2Parser {
     case .continue, .end:
       guard buffer.active else {
         log.info("ignoring SysEx7 \(status == .end ? "end" : "continue") on group \(group) without a start")
-        return
+        return nil
       }
     }
 
@@ -381,114 +390,140 @@ private extension MIDI2Parser {
       }
     }
 
-    guard status == .complete || status == .end else { return }
+    guard status == .complete || status == .end else { return nil }
 
+    var message: MIDIMessage?
     if buffer.invalid {
       log.info("dropping invalid SysEx payload on group \(group)")
-    } else {
+    } else if wanted {
       log.debug("SysEx - \(buffer.bytes.count) bytes on group \(group)")
-      receiver?.systemExclusive(source: source, data: buffer.bytes, group: group)
+      message = .systemExclusive(data: buffer.payloadCopy)
     }
     buffer.finish()
+    return message
   }
 
-  func dispatchSystemCommandAndRealTime(receiver: Receiver, source: MIDIUniqueID, data: UInt32) {
-    let group = data.byte0.lowNibble
+  /**
+   Convert a system common or real-time (MT 1) message.
+
+   - parameter data: the word of the message
+   - returns: the message, or nil if the status is not valid
+   */
+  func systemCommonAndRealTimeMessage(_ data: UInt32) -> MIDIMessage? {
     switch SystemCommonAndRealTimeMessage.from(word: data) {
-    case .timeCodeQuarterFrame: receiver.timeCodeQuarterFrame(source: source, value: data.byte2, group: group)
-    case .songPositionPointer: receiver.songPositionPointer(source: source, value: toMidi1Word(value: data),
-                                                            group: group)
-    case .songSelect: receiver.songSelect(source: source, value: data.byte2, group: group)
-    case .tuneRequest: receiver.tuneRequest(source: source, group: group)
-    case .timingClock: receiver.timingClock(source: source, group: group)
-    case .startCurrentSequence: receiver.startCurrentSequence(source: source, group: group)
-    case .continueCurrentSequence: receiver.continueCurrentSequence(source: source, group: group)
-    case .stopCurrentSequence: receiver.stopCurrentSequence(source: source, group: group)
-    case .activeSensing: receiver.activeSensing(source: source, group: group)
-    case .reset: receiver.systemReset(source: source, group: group)
-    case nil: log.error("invalid SystemCommonAndRealTimeMessage - \(data)")
+    case .timeCodeQuarterFrame: return .timeCodeQuarterFrame(value: .init(truncatingIfNeeded: data.byte2))
+    case .songPositionPointer: return .songPositionPointer(beats: midi1Word(data))
+    case .songSelect: return .songSelect(song: .init(truncatingIfNeeded: data.byte2))
+    case .tuneRequest: return .tuneRequest
+    case .timingClock: return .timingClock
+    case .startCurrentSequence: return .start
+    case .continueCurrentSequence: return .continue
+    case .stopCurrentSequence: return .stop
+    case .activeSensing: return .activeSensing
+    case .reset: return .systemReset
+    case nil:
+      log.error("invalid SystemCommonAndRealTimeMessage - \(data)")
+      return nil
     }
   }
 
-  func dispatchMIDI1Message(receiver: Receiver, source: MIDIUniqueID, data: UInt32) {
-    let group = data.byte0.lowNibble
-    let channel = ChannelVoiceMessage.channel(word: data)
+  /**
+   Convert a MIDI 1.0 channel voice (MT 2) message. As in a MIDI 1.0 byte stream, a note-on with a velocity of 0 is a
+   note-off.
+
+   - parameter data: the word of the message
+   - returns: the message, or nil if the status is not valid in a MIDI 1.0 channel voice message
+   */
+  func midi1ChannelVoiceMessage(_ data: UInt32) -> MIDIMessage? {
+    let channel = UInt4(truncatingIfNeeded: ChannelVoiceMessage.channel(word: data))
+    let data1 = UInt7(truncatingIfNeeded: data.byte2)
+    let data2 = UInt7(truncatingIfNeeded: data.byte3)
     switch ChannelVoiceMessage.from(word: data) {
     case .noteOff:
-      receiver.noteOff(source: source, note: data.byte2, velocity: data.byte3, group: group, channel: channel)
+      return .noteOff(channel: channel, note: data1, velocity: .init(midi1: data2), attribute: nil)
     case .noteOn:
-      receiver.noteOn(source: source, note: data.byte2, velocity: data.byte3, group: group, channel: channel)
+      return data2 == 0
+      ? .noteOff(channel: channel, note: data1, velocity: .init(midi1: 0), attribute: nil)
+      : .noteOn(channel: channel, note: data1, velocity: .init(midi1: data2), attribute: nil)
     case .polyphonicKeyPressure:
-      receiver.polyphonicKeyPressure(source: source, note: data.byte2, pressure: data.byte3, group: group,
-                                     channel: channel)
+      return .polyphonicKeyPressure(channel: channel, note: data1, pressure: .init(midi1: data2))
     case .controlChange:
-      receiver.controlChange(source: source, controller: data.byte2, value: data.byte3, group: group,
-                             channel: channel)
+      return .controlChange(channel: channel, controller: data1, value: .init(midi1: data2))
     case .programChange:
-      receiver.programChange(source: source, program: data.byte2, group: group, channel: channel)
+      return .programChange(channel: channel, program: data1, bank: nil)
     case .channelPressure:
-      receiver.channelPressure(source: source, pressure: data.byte2, group: group, channel: channel)
+      return .channelPressure(channel: channel, pressure: .init(midi1: data1))
     case .pitchBendChange:
-      receiver.pitchBendChange(source: source, value: toMidi1Word(value: data), group: group, channel: channel)
-    default: log.debug("ignoring MIDI 2.0-only or invalid status in MIDI 1.0 channel voice message - \(data)")
+      return .pitchBend(channel: channel, value: .init(midi1: midi1Word(data)))
+    case .registeredPerNoteControllerChange, .assignablePerNoteControllerChange, .registeredControllerChange,
+        .assignableControllerChange, .relativeRegisteredControllerChange, .relativeAssignableControllerChange,
+        .perNotePitchBendChange, .perNoteManagement, nil:
+      log.debug("ignoring MIDI 2.0-only or invalid status in MIDI 1.0 channel voice message - \(data)")
+      return nil
     }
   }
 
-  func dispatchMIDI2Message(receiver: Receiver, source: MIDIUniqueID, data1: UInt32, data2: UInt32) {
-    func toInt32(value: UInt32) -> Int32 { .init(bitPattern: value) }
-    let group = data1.byte0.lowNibble
-    let channel = ChannelVoiceMessage.channel(word: data1)
+  /**
+   Convert a MIDI 2.0 channel voice (MT 4) message.
+
+   - parameter data1: the first word of the message
+   - parameter data2: the second word of the message
+   - returns: the message, or nil if the status is not valid
+   */
+  func midi2ChannelVoiceMessage(_ data1: UInt32, _ data2: UInt32) -> MIDIMessage? {
+    let channel = UInt4(truncatingIfNeeded: ChannelVoiceMessage.channel(word: data1))
+    let note = UInt7(truncatingIfNeeded: data1.byte2)
     // For (N)RPN messages, byte2 holds the 7-bit bank and byte3 holds the 7-bit index.
-    let bank = data1.byte2 & 0x7F
-    let index = data1.byte3 & 0x7F
+    let bank = UInt7(truncatingIfNeeded: data1.byte2)
+    let index = UInt7(truncatingIfNeeded: data1.byte3)
+    let value = ControlValue(midi2: data2)
     switch ChannelVoiceMessage.from(word: data1) {
     case .registeredPerNoteControllerChange:
-      receiver.registeredPerNoteControllerChange(source: source, note: data1.byte2, controller: data1.byte3,
-                                                 value: data2, group: group, channel: channel)
+      return .registeredPerNoteController(channel: channel, note: note, controller: data1.byte3, value: value)
     case .assignablePerNoteControllerChange:
-      receiver.assignablePerNoteControllerChange(source: source, note: data1.byte2, controller: data1.byte3,
-                                                 value: data2, group: group, channel: channel)
+      return .assignablePerNoteController(channel: channel, note: note, controller: data1.byte3, value: value)
     case .registeredControllerChange:
-      receiver.registeredControllerChange(source: source, bank: bank, index: index, value: data2, group: group,
-                                          channel: channel)
+      return .registeredController(channel: channel, bank: bank, index: index, value: value)
     case .assignableControllerChange:
-      receiver.assignableControllerChange(source: source, bank: bank, index: index, value: data2, group: group,
-                                          channel: channel)
+      return .assignableController(channel: channel, bank: bank, index: index, value: value)
     case .relativeRegisteredControllerChange:
-      receiver.relativeRegisteredControllerChange(source: source, bank: bank, index: index,
-                                                  value: toInt32(value: data2), group: group, channel: channel)
+      return .relativeRegisteredController(channel: channel, bank: bank, index: index, delta: .init(bitPattern: data2))
     case .relativeAssignableControllerChange:
-      receiver.relativeAssignableControllerChange(source: source, bank: bank, index: index,
-                                                  value: toInt32(value: data2), group: group, channel: channel)
+      return .relativeAssignableController(channel: channel, bank: bank, index: index, delta: .init(bitPattern: data2))
     case .perNotePitchBendChange:
-      receiver.perNotePitchBendChange(source: source, note: data1.byte2, value: data2, group: group,
-                                      channel: channel)
+      return .perNotePitchBend(channel: channel, note: note, value: .init(midi2: data2))
     case .noteOff:
-      receiver.noteOff2(source: source, note: data1.byte2, velocity: data2.word0, group: group, channel: channel,
-                        attributeType: data1.byte3, attributeData: data2.word1)
+      return .noteOff(channel: channel, note: note, velocity: .init(midi2: data2.word0),
+                      attribute: .init(type: data1.byte3, data: data2.word1))
     case .noteOn:
-      receiver.noteOn2(source: source, note: data1.byte2, velocity: data2.word0, group: group, channel: channel,
-                       attributeType: data1.byte3, attributeData: data2.word1)
+      return .noteOn(channel: channel, note: note, velocity: .init(midi2: data2.word0),
+                     attribute: .init(type: data1.byte3, data: data2.word1))
     case .polyphonicKeyPressure:
-      receiver.polyphonicKeyPressure2(source: source, note: data1.byte2, pressure: data2, group: group,
-                                      channel: channel)
+      return .polyphonicKeyPressure(channel: channel, note: note, pressure: value)
     case .controlChange:
-      receiver.controlChange2(source: source, controller: data1.byte2, value: data2, group: group, channel: channel)
+      return .controlChange(channel: channel, controller: note, value: value)
     case .programChange:
       // Word 2 layout: [program][reserved][bank MSB][bank LSB] with 7-bit values. Bit 0 of byte3 of word 1 is the
       // "bank valid" flag.
-      let program = data2.byte0 & 0x7F
-      let bank: UInt16? = data1.byte3[0] ? UInt16(data2.byte2 & 0x7F) << 7 | UInt16(data2.byte3 & 0x7F) : nil
-      receiver.programChange2(source: source, program: program, bank: bank, group: group, channel: channel)
+      let bank: UInt14? = data1.byte3[0]
+      ? UInt14(msb: .init(truncatingIfNeeded: data2.byte2), lsb: .init(truncatingIfNeeded: data2.byte3))
+      : nil
+      return .programChange(channel: channel, program: .init(truncatingIfNeeded: data2.byte0), bank: bank)
     case .channelPressure:
-      receiver.channelPressure2(source: source, pressure: data2, group: group, channel: channel)
+      return .channelPressure(channel: channel, pressure: value)
     case .pitchBendChange:
-      receiver.pitchBendChange2(source: source, value: data2, group: group, channel: channel)
+      return .pitchBend(channel: channel, value: .init(midi2: data2))
     case .perNoteManagement:
-      receiver.perNoteManagement(source: source, note: data1.byte2, detach: data1.byte3[1], reset: data1.byte3[0],
-                                 group: group, channel: channel)
-    case nil: log.error("invalid ChannelVoiceMessage - \(data1)")
+      return .perNoteManagement(channel: channel, note: note, detach: data1.byte3[1], reset: data1.byte3[0])
+    case nil:
+      log.error("invalid ChannelVoiceMessage - \(data1)")
+      return nil
     }
+  }
+
+  /// - returns: the 14-bit value held in bytes 2 (LSB) and 3 (MSB) of a word
+  private func midi1Word(_ value: UInt32) -> UInt14 {
+    UInt14(msb: .init(truncatingIfNeeded: value.byte3), lsb: .init(truncatingIfNeeded: value.byte2))
   }
 }
 // swiftlint:enable cyclomatic_complexity

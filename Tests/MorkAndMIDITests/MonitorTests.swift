@@ -154,7 +154,7 @@ extension CoreMIDITests {
 
     @Test(.requiresVirtualSources)
     func emptyClientName() async {
-      midi = .init(clientName: "", uniqueId: 123, midiProto: .legacy)
+      midi = .init(configuration: .init(clientName: "", uniqueId: 123, midiProto: .legacy))
       midi.start()
       await createSource1()
       await waitUntil(timeout: .seconds(5)) { midi.activeConnections.contains(source1.uniqueId) }

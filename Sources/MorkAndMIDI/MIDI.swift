@@ -5,14 +5,19 @@ import Foundation
 import os
 
 /**
- Connects to any and all MIDI sources, processing all messages it sees. Create an instance, set the `receiver` to
- receive the incoming MIDI traffic, and optionally set a `monitor` to learn about connectivity changes.
+ Connects to any and all MIDI sources, processing all messages it sees. Create an instance, choose one or more ways to
+ receive the incoming MIDI traffic as `MIDIEvent` values, and optionally set a `monitor` to learn about connectivity
+ changes. Incoming messages are delivered in three ways, which may be used together:
+
+ - `onEvent` -- a closure called directly on CoreMIDI's high-priority receive thread, with no thread hop, so latency is
+   as low as possible. It must be thread-safe and return quickly.
+ - `eventQueue` -- a lock-free queue for a real-time consumer such as an audio render callback. Only present if
+   `Configuration.eventQueueCapacity` is positive. It never holds SysEx messages.
+ - `events(bufferingPolicy:)` -- an `AsyncStream` of events for consumers that are not real-time, such as UI or logging.
 
  Threading model:
 
  - `MIDI` is `Sendable` and may be used from any thread. Only `start()` is restricted to the main actor.
- - `Receiver` methods are invoked directly on CoreMIDI's high-priority receive thread. There is no thread hop, so
-   latency is as low as possible, but implementations must be thread-safe and should return quickly.
  - `Monitor` methods are always delivered asynchronously on the main actor, in the order the events occurred.
  - `status` is an `@Observable` main-actor mirror of the connection state that is suitable for driving UI.
  */
@@ -21,15 +26,55 @@ public final class MIDI: Sendable {
   public static let defaultMaxSysExSize = 4096 * 4 // 16K
   /// Default maximum numbe of SysEx8 payload buffers that will be available
   public static let defaultMaxSysEx8PoolSize = 8
-  /// The MIDI protocol we are expecting.
-  public let midiProto: MIDIProto
-  /// The name of the MIDI client
-  public let clientName: String
-  /// The maximum size in bytes of a SysEx payload. Larger payloads are dropped. Every connection reserves storage for
-  /// payloads of this size: one buffer for MIDIProto.legacy, and 24 buffers (16 for SysEx7, 8 for SysEx8) otherwise.
-  public let maxSysExSize: Int
-  /// The maximum number of SysEx payload buffers that will be available for interleaved processing.
-  public let maxSysEx8PoolSize: Int
+
+  /**
+   The settings of a `MIDI` instance, fixed when it is created.
+   */
+  public struct Configuration: Sendable, Equatable {
+    /// The name of the MIDI client. It is visible in CoreMIDI queries.
+    public var clientName: String
+    /// The unique ID to use for the input port of the client
+    public var uniqueId: MIDIUniqueID
+    /// The Apple MIDI protocol / API to use
+    public var midiProto: MIDIProto
+    /// How long to ignore traffic from a newly-connected source
+    public var quarantineDuration: Duration
+    /// The maximum size in bytes of a SysEx payload. Larger payloads are dropped. Negative values are treated as zero,
+    /// which disables receiving SysEx payloads. Storage for payloads of this size is reserved up front so that
+    /// collecting a payload does not allocate memory: one buffer per connection for `MIDIProto.legacy`, and 16 SysEx7
+    /// buffers plus `maxSysEx8PoolSize` SysEx8 buffers per connection otherwise.
+    public var maxSysExSize: Int
+    /// The maximum number of SysEx8 payloads that may be in progress at the same time per connection. Negative values
+    /// are treated as zero.
+    public var maxSysEx8PoolSize: Int
+    /// The capacity of `MIDI.eventQueue`, rounded up to a power of two. If zero or less (the default), there is no
+    /// queue.
+    public var eventQueueCapacity: Int
+
+    public init(
+      clientName: String,
+      uniqueId: MIDIUniqueID,
+      midiProto: MIDIProto = .v1_0,
+      quarantineDuration: Duration = .zero,
+      maxSysExSize: Int = MIDI.defaultMaxSysExSize,
+      maxSysEx8PoolSize: Int = MIDI.defaultMaxSysEx8PoolSize,
+      eventQueueCapacity: Int = 0
+    ) {
+      self.clientName = clientName
+      self.uniqueId = uniqueId
+      self.midiProto = midiProto
+      self.quarantineDuration = quarantineDuration
+      self.maxSysExSize = maxSysExSize
+      self.maxSysEx8PoolSize = maxSysEx8PoolSize
+      self.eventQueueCapacity = eventQueueCapacity
+    }
+  }
+
+  /// The settings of this instance. Negative sizes have been replaced with zero.
+  public let configuration: Configuration
+  /// Lock-free queue of incoming events for a single real-time consumer, such as an audio render callback. Present
+  /// only if `Configuration.eventQueueCapacity` is positive. SysEx messages are never added to it.
+  public let eventQueue: MIDIEventQueue?
   /// Observable view of the connection state for use on the main actor (e.g. SwiftUI). It is updated asynchronously
   /// shortly after the state changes.
   public let status: MIDIStatus
@@ -71,15 +116,15 @@ public final class MIDI: Sendable {
   public var inputPort: MIDIPortRef { state.withLock { $0.inputPort } }
   public var ourUniqueId: MIDIUniqueID { state.withLock { $0.ourUniqueId } }
 
-  /// The channel that channel messages must be on to be sent to the `receiver`. A value of -1 (the default) accepts
-  /// messages from all channels.
+  /// The channel that channel messages must be on to be delivered. A value of -1 (the default) accepts messages from
+  /// all channels.
   public var channelFilter: Int {
     get { state.withLock { $0.channelFilter } }
     set { state.withLock { $0.channelFilter = newValue } }
   }
 
-  /// The MIDI v2 group that messages must be in to be sent to the `receiver`. A value of -1 (the default) accepts
-  /// messages from all groups.
+  /// The MIDI v2 group that messages must be in to be delivered. A value of -1 (the default) accepts messages from all
+  /// groups.
   public var groupFilter: Int {
     get { state.withLock { $0.groupFilter } }
     set { state.withLock { $0.groupFilter = newValue } }
@@ -93,10 +138,36 @@ public final class MIDI: Sendable {
     set { state.withLock { $0.connectionFilter = newValue } }
   }
 
-  /// Delegate which will receive incoming MIDI messages on CoreMIDI's receive thread. Held weakly.
-  public var receiver: (any Receiver)? {
-    get { state.withLock { $0.receiver } }
-    set { state.withLock { $0.receiver = newValue } }
+  /// Closure called with each incoming event, directly on CoreMIDI's high-priority receive thread. It must be
+  /// thread-safe, return quickly, and never block. Held strongly.
+  public var onEvent: (@Sendable (MIDIEvent) -> Void)? {
+    get { state.withLock { $0.onEvent } }
+    set { state.withLock { $0.onEvent = newValue } }
+  }
+
+  /**
+   Obtain a new stream of incoming events, for consumers that are not real-time. Each call returns a new, independent
+   stream; the stream ends when the `MIDI` instance goes away, and stops receiving events when its consumer stops
+   iterating it.
+
+   - parameter bufferingPolicy: what to do with events that arrive while the consumer is busy. The default keeps the
+   newest 1024 events.
+   - returns: the new stream
+   */
+  public func events(
+    bufferingPolicy: AsyncStream<MIDIEvent>.Continuation.BufferingPolicy = .bufferingNewest(1024)
+  ) -> AsyncStream<MIDIEvent> {
+    let (stream, continuation) = AsyncStream.makeStream(of: MIDIEvent.self, bufferingPolicy: bufferingPolicy)
+    let id = state.withLock { state in
+      let id = state.nextStreamId
+      state.nextStreamId += 1
+      state.streams.append(.init(id: id, continuation: continuation))
+      return id
+    }
+    continuation.onTermination = { [weak self] _ in
+      self?.state.withLock { $0.streams.removeAll { $0.id == id } }
+    }
+    return stream
   }
 
   /// Delegate which will receive notifications about MIDI connectivity on the main actor. Held weakly.
@@ -122,11 +193,31 @@ public final class MIDI: Sendable {
     }
   }
 
-  /// Snapshot of what a parser needs to filter and dispatch messages. Taken once per packet.
+  /// An `AsyncStream` created by `events(bufferingPolicy:)`
+  struct EventStream: Sendable {
+    let id: Int
+    let continuation: AsyncStream<MIDIEvent>.Continuation
+  }
+
+  /// Snapshot of what a parser needs to filter and deliver messages. Taken once per packet.
   struct ReceiveContext: Sendable {
-    let receiver: (any Receiver)?
+    let onEvent: (@Sendable (MIDIEvent) -> Void)?
+    let eventQueue: MIDIEventQueue?
+    let streams: [EventStream]
     let channelFilter: Int
     let groupFilter: Int
+
+    /// True if there is anything to deliver events to. When false, parsers only track state.
+    var hasConsumers: Bool { onEvent != nil || eventQueue != nil || !streams.isEmpty }
+
+    /// Deliver an event to all consumers
+    func deliver(_ event: MIDIEvent) {
+      onEvent?(event)
+      eventQueue?.push(event)
+      for stream in streams {
+        stream.continuation.yield(event)
+      }
+    }
   }
 
   /// All mutable state of a MIDI instance. Only accessed while holding the `state` lock.
@@ -143,7 +234,9 @@ public final class MIDI: Sendable {
     var groupFilter = -1
     var connectionFilter: (@Sendable (MIDIUniqueID) -> Bool)?
     var statusUpdatePending = false
-    weak var receiver: (any Receiver)?
+    var onEvent: (@Sendable (MIDIEvent) -> Void)?
+    var streams = [EventStream]()
+    var nextStreamId = 0
     weak var monitor: (any Monitor)?
   }
 
@@ -205,50 +298,42 @@ connected: \(connected)
     }
   }
 
-  /// Snapshot of the receiver and its filters for use by the parsers.
+  /// Snapshot of the event consumers and filters for use by the parsers.
   var receiveContext: ReceiveContext {
-    state.withLock { .init(receiver: $0.receiver, channelFilter: $0.channelFilter, groupFilter: $0.groupFilter) }
+    state.withLock {
+      .init(onEvent: $0.onEvent, eventQueue: eventQueue, streams: $0.streams, channelFilter: $0.channelFilter,
+            groupFilter: $0.groupFilter)
+    }
   }
 
+  private var clientName: String { configuration.clientName }
+  private var midiProto: MIDIProto { configuration.midiProto }
   private let inputPortName: String
-  private let quarantineDuration: Duration
-  private let eventQueue: DispatchQueue
+  /// Serial queue for connection changes
+  private let connectionQueue: DispatchQueue
   private let state: OSAllocatedUnfairLock<State>
 
   /**
    Create new instance. Call `start()` to initialize CoreMIDI and create an input port to receive MIDI traffic.
 
-   - parameter clientName: the name for the MIDI client. This will be visible to in CoreMIDI queries
-   - parameter uniqueId: the unique ID to use for the input port of the client
-   - parameter midiProto: the Apple MIDI protocol / API to use
-   - parameter quarantineDuration: how long to ignore traffic from a newly-connected source
-   - parameter maxSysExSize: the maximum size in bytes of a SysEx payload. Larger payloads are dropped. Negative values
-   are treated as zero which effectively disables receiving any SysEx payloads. Buffer(s) for SysEx payloads are allocated
-   at initialization time in order to keep from allocating memory while processing MIDI messages. For MIDI v1, there is one
-   buffer per connection. For MIDI v2, there are currently 8 buffers available in a pool due the ability of a connection to
-   send payloads with different group IDs.
+   - parameter configuration: the settings to use
    */
-  public init(
-    clientName: String,
-    uniqueId: MIDIUniqueID,
-    midiProto: MIDIProto = .v1_0,
-    quarantineDuration: Duration = .zero,
-    maxSysExSize: Int = MIDI.defaultMaxSysExSize,
-    maxSysEx8PoolSize: Int = MIDI.defaultMaxSysEx8PoolSize
-  ) {
-    self.midiProto = midiProto
-    self.clientName = clientName
-    self.maxSysExSize = max(0, maxSysExSize)
-    self.maxSysEx8PoolSize = max(0, maxSysEx8PoolSize)
+  public init(configuration: Configuration) {
+    var configuration = configuration
+    configuration.maxSysExSize = max(0, configuration.maxSysExSize)
+    configuration.maxSysEx8PoolSize = max(0, configuration.maxSysEx8PoolSize)
+    configuration.eventQueueCapacity = max(0, configuration.eventQueueCapacity)
+    self.configuration = configuration
+    self.eventQueue = configuration.eventQueueCapacity > 0 ? .init(capacity: configuration.eventQueueCapacity) : nil
     self.status = MIDIStatus()
-    self.inputPortName = clientName + " In"
-    self.quarantineDuration = quarantineDuration
-    self.state = .init(initialState: .init(ourUniqueId: uniqueId))
+    self.inputPortName = configuration.clientName + " In"
+    self.state = .init(initialState: .init(ourUniqueId: configuration.uniqueId))
 
+    let clientName = configuration.clientName
     let name = clientName.isEmpty ? UUID().uuidString : clientName.onlyAlphaNumerics
-    let eventQueueName = "\(Bundle.main.bundleIdentifier ?? "com.braysoft.MorkAndMIDI").midi.\(name).events"
-    self.eventQueue = DispatchQueue(
-      label: eventQueueName,
+    let connectionQueueName = "\(Bundle.main.bundleIdentifier ?? "com.braysoft.MorkAndMIDI").midi.\(name).events"
+    self.connectionQueue = DispatchQueue(
+      label: connectionQueueName,
       qos: .userInitiated,
       attributes: [],
       autoreleaseFrequency: .workItem,
@@ -260,6 +345,9 @@ connected: \(connected)
    Tear down MIDI plumbing.
    */
   deinit {
+    // End the event streams. Their termination handlers hold `self` weakly, so they do nothing now.
+    let streams = state.withLock { $0.streams }
+    streams.forEach { $0.continuation.finish() }
     notifyMonitor { $0.willUninitialize() }
   }
 }
@@ -325,7 +413,7 @@ extension MIDI {
     notifyMonitor { $0.didCreate(inputPort: inputPort) }
 
     configureNetworkConnections()
-    self.eventQueue.async { [weak self] in
+    self.connectionQueue.async { [weak self] in
       self?.updateConnections()
     }
 
@@ -400,7 +488,7 @@ extension MIDI {
       log.info("connect - invalid endpoints: \(endpoints.map(\.logInfo))")
       return false
     }
-    return eventQueue.sync {
+    return connectionQueue.sync {
       guard self.connectSource(endpoint: endpoints[0], unchecked: unchecked) != nil else { return false }
       self.state.withLock { _ = $0.activeConnections.insert(uniqueId) }
       self.scheduleStatusUpdate()
@@ -414,7 +502,7 @@ extension MIDI {
    - parameter uniqueId: the unique ID of the endpoint
    */
   public func disconnect(from uniqueId: MIDIUniqueID) {
-    eventQueue.sync {
+    connectionQueue.sync {
       _ = self.disconnectSource(uniqueId: uniqueId)
     }
   }
@@ -459,7 +547,7 @@ extension MIDI {
         }
       }
       else if messageID == .msgSetupChanged {
-        self.eventQueue.async {
+        self.connectionQueue.async {
           self.updateConnections()
         }
       }
@@ -525,14 +613,14 @@ extension MIDI {
   private func processPacketList(packetList: UnsafePointer<MIDIPacketList>, uniqueId: MIDIUniqueID, parser: MIDI1Parser) {
     log.debug("processPacketList - \(uniqueId.asHex)")
     for packet in packetList.unsafeSequence() {
-      parser.parse(source: uniqueId, bytes: MIDIPacket.ByteCollection(packet))
+      parser.parse(source: uniqueId, timestamp: packet.pointee.timeStamp, bytes: MIDIPacket.ByteCollection(packet))
     }
   }
 
   private func processEventList(eventList: UnsafePointer<MIDIEventList>, uniqueId: MIDIUniqueID, parser: MIDI2Parser) {
     log.debug("processEventList - \(uniqueId.asHex)")
     eventList.unsafeSequence().forEach { eventPacket in
-      parser.parse(source: uniqueId, words: eventPacket.words())
+      parser.parse(source: uniqueId, timestamp: eventPacket.pointee.timeStamp, words: eventPacket.words())
     }
   }
 
@@ -584,7 +672,7 @@ extension MIDI {
 
     // Legacy only supports MIDI v1 messages so we need MIDI1Parser. Otherwsise, use the MIDI2Parser which supports v1 and v2.
     let parser: Parser = self.midiProto == .legacy ? .v1(.init(midi: self)) : .v2(.init(midi: self))
-    let connectionState = ConnectionState(parser: parser, quarantineDuration: quarantineDuration)
+    let connectionState = ConnectionState(parser: parser, quarantineDuration: configuration.quarantineDuration)
     state.withLock { $0.connectionState[endpoint] = connectionState }
 
     let success = MIDIPortConnectSource(inputPort, endpoint, endpoint.refCon)

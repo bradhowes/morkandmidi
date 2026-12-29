@@ -9,15 +9,15 @@ import Testing
 struct MIDI2ParserTests {
 
   let uniqueId: MIDIUniqueID = 987_654
-  let receiver = TestReceiver()
+  let recorder = EventRecorder()
   var midi: MIDI
   var parser: MIDI2Parser
   let packetBuilder = MIDIEventPacket.Builder(maximumNumberMIDIWords: 64)
   let sourceUniqueId: MIDIUniqueID = 10101
 
   init() {
-    midi = MIDI(clientName: "MIDI2ParserTests", uniqueId: uniqueId, midiProto: .v2_0)
-    midi.receiver = receiver
+    midi = MIDI(configuration: .init(clientName: "MIDI2ParserTests", uniqueId: uniqueId, midiProto: .v2_0))
+    recorder.attach(to: midi)
     parser = .init(midi: midi)
     packetBuilder.timeStamp = 0
   }
@@ -98,9 +98,9 @@ struct MIDI2ParserTests {
     packetBuilder.append(UInt32(0x51_23_45_67), UInt32(0x00), UInt32(0x00), UInt32(0x00))
     packetBuilder.append(UInt32(0x61_81_01_02))
     packetBuilder.withUnsafePointer { pointer in
-      parser.parse(source: 456, words: pointer.words())
+      parser.parse(source: 456, timestamp: 0, words: pointer.words())
     }
-    #expect(receiver.received.count == 1)
+    #expect(recorder.messages == [.noteOff1(1, 1, 2)])
   }
 
   @Test func `Parsing MIDI 1 channel voice messages`() {
@@ -112,27 +112,60 @@ struct MIDI2ParserTests {
     packetBuilder.append(UInt32(0x21_D6_0B_0C))
     packetBuilder.append(UInt32(0x21_E7_0D_0E))
     packetBuilder.withUnsafePointer { pointer in
-      parser.parse(source: 456, words: pointer.words())
+      parser.parse(source: 456, timestamp: 0, words: pointer.words())
     }
-    #expect(7 == receiver.received.count)
-    #expect(receiver.received[0] == "noteOff 1 2")
-    #expect(receiver.received[1] == "noteOn 3 4")
-    #expect(receiver.received[2] == "polyphonicKeyPressure 5 6")
-    #expect(receiver.received[3] == "controlChange 7 8")
-    #expect(receiver.received[4] == "programChange 9")
-    #expect(receiver.received[5] == "channelPressure 11")
-    #expect(receiver.received[6] == "pitchBendChange 1805")
+    let expected: [MIDIMessage] = [
+      .noteOff1(1, 1, 2),
+      .noteOn1(2, 3, 4),
+      .polyPressure1(3, 5, 6),
+      .controlChange1(4, 7, 8),
+      .programChange1(5, 9),
+      .channelPressure1(6, 11),
+      .pitchBend1(7, 1805)
+    ]
+    #expect(recorder.messages == expected)
+  }
+
+  @Test func `MIDI 1 note on with zero velocity is note off`() {
+    packetBuilder.append(UInt32(0x22_93_3C_00))
+    packetBuilder.append(UInt32(0x22_93_3C_01))
+    packetBuilder.withUnsafePointer { pointer in
+      parser.parse(source: 456, timestamp: 0, words: pointer.words())
+    }
+    #expect(recorder.messages == [.noteOff1(3, 60, 0), .noteOn1(3, 60, 1)])
+  }
+
+  @Test func `MIDI 2 note on with zero velocity is note on`() {
+    packetBuilder.append(UInt32(0x42_93_3C_00), UInt32(0x00_00_00_00))
+    packetBuilder.withUnsafePointer { pointer in
+      parser.parse(source: 456, timestamp: 0, words: pointer.words())
+    }
+    #expect(recorder.messages == [.noteOn2(3, 60, 0)])
+    if case let .noteOn(_, _, velocity, _) = recorder.messages.first {
+      #expect(velocity.midi1NoteOn == 1)
+    }
+  }
+
+  @Test func `Source, timestamp, and group are reported`() {
+    packetBuilder.timeStamp = 987_654_321
+    packetBuilder.append(UInt32(0x2A_93_3C_40))
+    packetBuilder.withUnsafePointer { pointer in
+      parser.parse(source: 456, timestamp: pointer.pointee.timeStamp, words: pointer.words())
+    }
+    #expect(recorder.events == [
+      MIDIEvent(source: .init(uniqueID: 456), timestamp: 987_654_321, group: 10, message: .noteOn1(3, 60, 64))
+    ])
   }
 
   @Test func `Parser ignores message if group mismatch`() {
     midi.groupFilter = 1
     packetBuilder.append(UInt32(0x21_81_01_02))
     packetBuilder.append(UInt32(0x11_92_01_02))
+    packetBuilder.append(UInt32(0x22_81_01_02))
     packetBuilder.withUnsafePointer { pointer in
-      parser.parse(source: 456, words: pointer.words())
+      parser.parse(source: 456, timestamp: 0, words: pointer.words())
     }
-    #expect(1 == receiver.received.count)
-    #expect(receiver.received[0] == "noteOff 1 2")
+    #expect(recorder.messages == [.noteOff1(1, 1, 2)])
   }
 
   @Test func `Parser ignores message if channel mismatch`() {
@@ -140,10 +173,9 @@ struct MIDI2ParserTests {
     packetBuilder.append(UInt32(0x21_81_01_02))
     packetBuilder.append(UInt32(0x21_92_01_02))
     packetBuilder.withUnsafePointer { pointer in
-      parser.parse(source: 456, words: pointer.words())
+      parser.parse(source: 456, timestamp: 0, words: pointer.words())
     }
-    #expect(1 == receiver.received.count)
-    #expect(receiver.received[0] == "noteOff 1 2")
+    #expect(recorder.messages == [.noteOff1(1, 1, 2)])
   }
 
   @Test func `Parsing MIDI 1 system messages`() {
@@ -160,19 +192,21 @@ struct MIDI2ParserTests {
     packetBuilder.append(UInt32(0x10_FF_13_14))
 
     packetBuilder.withUnsafePointer { pointer in
-      parser.parse(source: 456, words: pointer.words())
+      parser.parse(source: 456, timestamp: 0, words: pointer.words())
     }
-    #expect(10 == receiver.received.count)
-    #expect(receiver.received[0] == "timeCodeQuarterFrame 1")
-    #expect(receiver.received[1] == "songPositionPointer 515")
-    #expect(receiver.received[2] == "songSelect 5")
-    #expect(receiver.received[3] == "tuneRequest")
-    #expect(receiver.received[4] == "timingClock")
-    #expect(receiver.received[5] == "startCurrentSequence")
-    #expect(receiver.received[6] == "continueCurrentSequence")
-    #expect(receiver.received[7] == "stopCurrentSequence")
-    #expect(receiver.received[8] == "activeSensing")
-    #expect(receiver.received[9] == "systemReset")
+    let expected: [MIDIMessage] = [
+      .timeCodeQuarterFrame(value: 1),
+      .songPositionPointer(beats: 515),
+      .songSelect(song: 5),
+      .tuneRequest,
+      .timingClock,
+      .start,
+      .continue,
+      .stop,
+      .activeSensing,
+      .systemReset
+    ]
+    #expect(recorder.messages == expected)
   }
 
   @Test func `Parsing MIDI 2 channel voice messages`() {
@@ -193,25 +227,27 @@ struct MIDI2ParserTests {
     packetBuilder.append(UInt32(0x41_58_0D_0E), UInt32(0xFF_12_34_07))
 
     packetBuilder.withUnsafePointer { pointer in
-      parser.parse(source: 456, words: pointer.words())
+      parser.parse(source: 456, timestamp: 0, words: pointer.words())
     }
 
-    #expect(14 == receiver.received.count)
-    #expect(receiver.received[0] == "noteOff2 1 4660 2 22136")
-    #expect(receiver.received[1] == "noteOn2 3 9029 4 26505")
-    #expect(receiver.received[2] == "polyphonicKeyPressure2 4 4294967295")
-    #expect(receiver.received[3] == "controlChange2 5 305419896")
-    #expect(receiver.received[4] == "programChange2 127 16383")
-    #expect(receiver.received[5] == "programChange2 127 nil")
-    #expect(receiver.received[6] == "channelPressure2 305419896")
-    #expect(receiver.received[7] == "pitchBendChange2 7")
+    let expected: [MIDIMessage] = [
+      .noteOff2(1, 1, 0x1234, 2, 0x5678),
+      .noteOn2(2, 3, 0x2345, 4, 0x6789),
+      .polyphonicKeyPressure(channel: 3, note: 4, pressure: .init(midi2: 0xFFFF_FFFF)),
+      .controlChange(channel: 4, controller: 5, value: .init(midi2: 0x1234_5678)),
+      .programChange(channel: 5, program: 127, bank: 16383),
+      .programChange(channel: 5, program: 127, bank: nil),
+      .channelPressure(channel: 6, pressure: .init(midi2: 0x1234_5678)),
+      .pitchBend(channel: 7, value: .init(midi2: 7)),
 
-    #expect(receiver.received[8] == "registeredPerNoteControllerChange 13 14 7 ch 8")
-    #expect(receiver.received[9] == "assignablePerNoteControllerChange 13 14 7 ch 8")
-    #expect(receiver.received[10] == "registeredControllerChange 13 14 7 ch 8")
-    #expect(receiver.received[11] == "assignableControllerChange 13 14 7 ch 8")
-    #expect(receiver.received[12] == "relativeRegisteredControllerChange 13 14 7 ch 8")
-    #expect(receiver.received[13] == "relativeAssignableControllerChange 13 14 -15584249 ch 8")
+      .registeredPerNoteController(channel: 8, note: 13, controller: 14, value: .init(midi2: 7)),
+      .assignablePerNoteController(channel: 8, note: 13, controller: 14, value: .init(midi2: 7)),
+      .registeredController(channel: 8, bank: 13, index: 14, value: .init(midi2: 7)),
+      .assignableController(channel: 8, bank: 13, index: 14, value: .init(midi2: 7)),
+      .relativeRegisteredController(channel: 8, bank: 13, index: 14, delta: 7),
+      .relativeAssignableController(channel: 8, bank: 13, index: 14, delta: -15584249)
+    ]
+    #expect(recorder.messages == expected)
   }
 
   @Test func `Per-note management`() {
@@ -220,32 +256,35 @@ struct MIDI2ParserTests {
     packetBuilder.append(UInt32(0x41_F0_13_34), UInt32(0x56_78_9A_BC))
     packetBuilder.append(UInt32(0x41_F0_14_35), UInt32(0x56_78_9A_BC))
     packetBuilder.withUnsafePointer { pointer in
-      parser.parse(source: 456, words: pointer.words())
+      parser.parse(source: 456, timestamp: 0, words: pointer.words())
     }
-    #expect(receiver.received[0] == "perNoteManagement 17 true false ch 0")
-    #expect(receiver.received[1] == "perNoteManagement 18 true true ch 0")
-    #expect(receiver.received[2] == "perNoteManagement 19 false false ch 0")
-    #expect(receiver.received[3] == "perNoteManagement 20 false true ch 0")
+    let expected: [MIDIMessage] = [
+      .perNoteManagement(channel: 0, note: 17, detach: true, reset: false),
+      .perNoteManagement(channel: 0, note: 18, detach: true, reset: true),
+      .perNoteManagement(channel: 0, note: 19, detach: false, reset: false),
+      .perNoteManagement(channel: 0, note: 20, detach: false, reset: true)
+    ]
+    #expect(recorder.messages == expected)
   }
 
-  @Test func `Parser without receiver`() {
-    midi.receiver = nil
+  @Test func `Parser without consumers`() {
+    midi.onEvent = nil
     packetBuilder.append(UInt32(0x41_F0_11_32), UInt32(0x56_78_9A_BC))
     packetBuilder.append(UInt32(0x41_F0_12_33), UInt32(0x56_78_9A_BC))
     packetBuilder.append(UInt32(0x41_F0_13_34), UInt32(0x56_78_9A_BC))
     packetBuilder.append(UInt32(0x41_F0_14_35), UInt32(0x56_78_9A_BC))
     packetBuilder.withUnsafePointer { pointer in
-      parser.parse(source: 456, words: pointer.words())
+      parser.parse(source: 456, timestamp: 0, words: pointer.words())
     }
-    #expect(receiver.received.isEmpty)
+    #expect(recorder.messages.isEmpty)
   }
 
   @Test func `Parser ignores unknown universal message type`() {
     packetBuilder.append(UInt32(0xF1_F0_11_32), UInt32(0x56_78_9A_BC))
     packetBuilder.withUnsafePointer { pointer in
-      parser.parse(source: 456, words: pointer.words())
+      parser.parse(source: 456, timestamp: 0, words: pointer.words())
     }
-    #expect(receiver.received.isEmpty)
+    #expect(recorder.messages.isEmpty)
   }
 
   @Test(arguments: zip(0..<16, [1, 1, 1, 2, 2, 4, 1, 1, 2, 2, 2, 3, 3, 4, 3, 4]))
@@ -269,9 +308,9 @@ struct MIDI2ParserTests {
     packetBuilder.append(UInt32(0xF0_00_00_00), UInt32(0x00), UInt32(0x00), UInt32(0x00))
     packetBuilder.append(noteOn)
     packetBuilder.withUnsafePointer { pointer in
-      parser.parse(source: 456, words: pointer.words())
+      parser.parse(source: 456, timestamp: 0, words: pointer.words())
     }
-    #expect(receiver.received == Array(repeating: "noteOn 60 64", count: 6))
+    #expect(recorder.messages == Array(repeating: .noteOn1(0, 60, 64), count: 6))
   }
 
   @Test func `Parser handles truncated MIDI 2 message`() {
@@ -279,9 +318,9 @@ struct MIDI2ParserTests {
     // MIDI 2 note on is 64 bits but only one word is present
     packetBuilder.append(UInt32(0x41_92_03_04))
     packetBuilder.withUnsafePointer { pointer in
-      parser.parse(source: 456, words: pointer.words())
+      parser.parse(source: 456, timestamp: 0, words: pointer.words())
     }
-    #expect(receiver.received == ["noteOff 1 2"])
+    #expect(recorder.messages == [.noteOff1(1, 1, 2)])
   }
 
   @Test func `Parser handles truncated data message`() {
@@ -289,9 +328,9 @@ struct MIDI2ParserTests {
     // 128-bit data message with only 3 words present
     packetBuilder.append(UInt32(0x50_00_00_00), UInt32(0x00), UInt32(0x00))
     packetBuilder.withUnsafePointer { pointer in
-      parser.parse(source: 456, words: pointer.words())
+      parser.parse(source: 456, timestamp: 0, words: pointer.words())
     }
-    #expect(receiver.received == ["noteOff 1 2"])
+    #expect(recorder.messages == [.noteOff1(1, 1, 2)])
   }
 
   @Test func `Program change bank is 14 bits`() {
@@ -302,9 +341,14 @@ struct MIDI2ParserTests {
     // Bank not valid: bank bytes are ignored
     packetBuilder.append(UInt32(0x40_C3_00_00), UInt32(0x07_00_01_02))
     packetBuilder.withUnsafePointer { pointer in
-      parser.parse(source: 456, words: pointer.words())
+      parser.parse(source: 456, timestamp: 0, words: pointer.words())
     }
-    #expect(receiver.received == ["programChange2 5 130", "programChange2 0 128", "programChange2 7 nil"])
+    let expected: [MIDIMessage] = [
+      .programChange(channel: 3, program: 5, bank: 130),
+      .programChange(channel: 3, program: 0, bank: 128),
+      .programChange(channel: 3, program: 7, bank: nil)
+    ]
+    #expect(recorder.messages == expected)
   }
 
   @Test func `Controller bank and index`() {
@@ -313,14 +357,15 @@ struct MIDI2ParserTests {
     packetBuilder.append(UInt32(0x40_45_00_7F), UInt32(0xFF_FF_FF_FF))
     packetBuilder.append(UInt32(0x40_56_03_04), UInt32(0x00_00_00_10))
     packetBuilder.withUnsafePointer { pointer in
-      parser.parse(source: 456, words: pointer.words())
+      parser.parse(source: 456, timestamp: 0, words: pointer.words())
     }
-    #expect(receiver.received == [
-      "registeredControllerChange 1 2 2147483648 ch 3",
-      "assignableControllerChange 127 0 1 ch 4",
-      "relativeRegisteredControllerChange 0 127 -1 ch 5",
-      "relativeAssignableControllerChange 3 4 16 ch 6"
-    ])
+    let expected: [MIDIMessage] = [
+      .registeredController(channel: 3, bank: 1, index: 2, value: .init(midi2: 0x8000_0000)),
+      .assignableController(channel: 4, bank: 127, index: 0, value: .init(midi2: 1)),
+      .relativeRegisteredController(channel: 5, bank: 0, index: 127, delta: -1),
+      .relativeAssignableController(channel: 6, bank: 3, index: 4, delta: 16)
+    ]
+    #expect(recorder.messages == expected)
   }
 
   @Test func `Per-note messages report channel`() {
@@ -329,14 +374,15 @@ struct MIDI2ParserTests {
     packetBuilder.append(UInt32(0x40_6C_3E_00), UInt32(0x80_00_00_00))
     packetBuilder.append(UInt32(0x40_FD_3F_03), UInt32(0x00))
     packetBuilder.withUnsafePointer { pointer in
-      parser.parse(source: 456, words: pointer.words())
+      parser.parse(source: 456, timestamp: 0, words: pointer.words())
     }
-    #expect(receiver.received == [
-      "registeredPerNoteControllerChange 60 7 1 ch 10",
-      "assignablePerNoteControllerChange 61 8 2 ch 11",
-      "perNotePitchBendChange 62 2147483648 ch 12",
-      "perNoteManagement 63 true true ch 13"
-    ])
+    let expected: [MIDIMessage] = [
+      .registeredPerNoteController(channel: 10, note: 60, controller: 7, value: .init(midi2: 1)),
+      .assignablePerNoteController(channel: 11, note: 61, controller: 8, value: .init(midi2: 2)),
+      .perNotePitchBend(channel: 12, note: 62, value: .center),
+      .perNoteManagement(channel: 13, note: 63, detach: true, reset: true)
+    ]
+    #expect(recorder.messages == expected)
   }
 
   @Test func `Channel filter applies to per-note pitch bend`() {
@@ -344,9 +390,9 @@ struct MIDI2ParserTests {
     packetBuilder.append(UInt32(0x40_61_3C_00), UInt32(0x80_00_00_00))
     packetBuilder.append(UInt32(0x40_62_3C_00), UInt32(0x80_00_00_01))
     packetBuilder.withUnsafePointer { pointer in
-      parser.parse(source: 456, words: pointer.words())
+      parser.parse(source: 456, timestamp: 0, words: pointer.words())
     }
-    #expect(receiver.received == ["perNotePitchBendChange 60 2147483649 ch 2"])
+    #expect(recorder.messages == [.perNotePitchBend(channel: 2, note: 60, value: .init(midi2: 0x8000_0001))])
   }
 
   @Test func `Group is reported`() {
@@ -355,10 +401,11 @@ struct MIDI2ParserTests {
     packetBuilder.append(UInt32(0x17_F8_00_00))                         // timing clock, group 7
     packetBuilder.append(UInt32(0x4F_C0_00_00), UInt32(0x01_00_00_00))  // MIDI 2 program change, group 15
     packetBuilder.withUnsafePointer { pointer in
-      parser.parse(source: 456, words: pointer.words())
+      parser.parse(source: 456, timestamp: 0, words: pointer.words())
     }
-    #expect(receiver.received == ["noteOn 60 64", "noteOn2 60 32768 0 0", "timingClock", "programChange2 1 nil"])
-    #expect(receiver.receivedGroups == [3, 5, 7, 15])
+    #expect(recorder.messages == [.noteOn1(0, 60, 64), .noteOn2(0, 60, 0x8000), .timingClock,
+                                  .programChange(channel: 0, program: 1, bank: nil)])
+    #expect(recorder.groups == [3, 5, 7, 15])
   }
 
   @Test func `Group filter applies to system messages`() {
@@ -368,10 +415,10 @@ struct MIDI2ParserTests {
     packetBuilder.append(UInt32(0x13_FA_00_00))
     packetBuilder.append(UInt32(0x12_F2_03_04))
     packetBuilder.withUnsafePointer { pointer in
-      parser.parse(source: 456, words: pointer.words())
+      parser.parse(source: 456, timestamp: 0, words: pointer.words())
     }
-    #expect(receiver.received == ["timingClock", "songPositionPointer 515"])
-    #expect(receiver.receivedGroups == [2, 2])
+    #expect(recorder.messages == [.timingClock, .songPositionPointer(beats: 515)])
+    #expect(recorder.groups == [2, 2])
   }
 
   @Test func `System messages ignore channel filter`() {
@@ -379,9 +426,9 @@ struct MIDI2ParserTests {
     packetBuilder.append(UInt32(0x10_F8_00_00))
     packetBuilder.append(UInt32(0x20_93_3C_40))
     packetBuilder.withUnsafePointer { pointer in
-      parser.parse(source: 456, words: pointer.words())
+      parser.parse(source: 456, timestamp: 0, words: pointer.words())
     }
-    #expect(receiver.received == ["timingClock"])
+    #expect(recorder.messages == [.timingClock])
   }
 
   @Test func `System messages do not update endpoint info`() {
@@ -389,9 +436,9 @@ struct MIDI2ParserTests {
     packetBuilder.append(UInt32(0x21_93_3C_40))   // group 1, channel 3
     packetBuilder.append(UInt32(0x14_F8_00_00))   // timing clock on group 4 -- low nibble of status is 8
     packetBuilder.withUnsafePointer { pointer in
-      parser.parse(source: source, words: pointer.words())
+      parser.parse(source: source, timestamp: 0, words: pointer.words())
     }
-    #expect(receiver.received == ["noteOn 60 64", "timingClock"])
+    #expect(recorder.messages == [.noteOn1(3, 60, 64), .timingClock])
     #expect(midi.groups[source] == 1)
     #expect(midi.channels[source] == 3)
   }
@@ -430,29 +477,29 @@ struct MIDI2ParserTests {
         builder.append(word)
       }
       builder.withUnsafePointer { pointer in
-        parser.parse(source: source, words: pointer.words())
+        parser.parse(source: source, timestamp: 0, words: pointer.words())
       }
     }
   }
 
   @Test func `SysEx7 complete message`() {
     send(sysEx7(status: 0, [0x7E, 0x7F, 0x06, 0x01]))
-    #expect(receiver.received == ["systemExclusive 4"])
-    #expect(receiver.sysExPayloads == [[0x7E, 0x7F, 0x06, 0x01]])
-    #expect(receiver.receivedGroups == [0])
+    #expect(recorder.messages == [.systemExclusive(data: [0x7E, 0x7F, 0x06, 0x01])])
+    #expect(recorder.sysExPayloads == [[0x7E, 0x7F, 0x06, 0x01]])
+    #expect(recorder.groups == [0])
     #expect(!parser.isInSysEx(group: 0))
   }
 
   @Test func `SysEx7 empty complete message`() {
     send(sysEx7(status: 0, []))
-    #expect(receiver.sysExPayloads == [[]])
+    #expect(recorder.sysExPayloads == [[]])
   }
 
   @Test func `SysEx7 start continue end`() {
     send(sysEx7(status: 1, [1, 2, 3, 4, 5, 6]) +
          sysEx7(status: 2, [7, 8, 9, 10, 11, 12]) +
          sysEx7(status: 3, [13, 14, 15]))
-    #expect(receiver.sysExPayloads == [Array(1...15)])
+    #expect(recorder.sysExPayloads == [Array(1...15)])
   }
 
   @Test func `SysEx7 spanning packets`() {
@@ -462,13 +509,13 @@ struct MIDI2ParserTests {
     #expect(parser.isInSysEx(group: 0))
     send(sysEx7(status: 3, [9]))
     #expect(!parser.isInSysEx(group: 0))
-    #expect(receiver.sysExPayloads == [Array(1...9)])
+    #expect(recorder.sysExPayloads == [Array(1...9)])
   }
 
   @Test func `SysEx7 with other messages interleaved`() {
     send(sysEx7(status: 1, [1, 2]) + [UInt32(0x20_90_3C_40), UInt32(0x10_F8_00_00)] + sysEx7(status: 3, [3]))
-    #expect(receiver.received == ["noteOn 60 64", "timingClock", "systemExclusive 3"])
-    #expect(receiver.sysExPayloads == [[1, 2, 3]])
+    #expect(recorder.messages == [.noteOn1(0, 60, 64), .timingClock, .systemExclusive(data: [1, 2, 3])])
+    #expect(recorder.sysExPayloads == [[1, 2, 3]])
   }
 
   @Test func `SysEx7 groups are independent`() {
@@ -476,87 +523,87 @@ struct MIDI2ParserTests {
          sysEx7(group: 2, status: 1, [10, 20]) +
          sysEx7(group: 1, status: 3, [3]) +
          sysEx7(group: 2, status: 3, [30]))
-    #expect(receiver.sysExPayloads == [[1, 2, 3], [10, 20, 30]])
-    #expect(receiver.receivedGroups == [1, 2])
+    #expect(recorder.sysExPayloads == [[1, 2, 3], [10, 20, 30]])
+    #expect(recorder.groups == [1, 2])
   }
 
   @Test func `SysEx7 continue and end without start are ignored`() {
     send(sysEx7(status: 2, [1, 2]) + sysEx7(status: 3, [3]))
-    #expect(receiver.received.isEmpty)
+    #expect(recorder.messages.isEmpty)
     #expect(!parser.isInSysEx(group: 0))
   }
 
   @Test func `SysEx7 start while active drops previous`() {
     send(sysEx7(status: 1, [1]) + sysEx7(status: 1, [2]) + sysEx7(status: 3, [3]))
-    #expect(receiver.sysExPayloads == [[2, 3]])
+    #expect(recorder.sysExPayloads == [[2, 3]])
   }
 
   @Test func `SysEx7 complete while active drops previous`() {
     send(sysEx7(status: 1, [1]) + sysEx7(status: 0, [2]))
-    #expect(receiver.sysExPayloads == [[2]])
+    #expect(recorder.sysExPayloads == [[2]])
     #expect(!parser.isInSysEx(group: 0))
   }
 
   @Test func `SysEx7 invalid byte count drops payload`() {
     send(sysEx7(status: 1, [1, 2]) + sysEx7(status: 2, count: 7, [3, 4, 5, 6, 7, 8]) + sysEx7(status: 3, [9]))
     send(sysEx7(status: 0, count: 15, [1, 2, 3, 4, 5, 6]))
-    #expect(receiver.received.isEmpty)
+    #expect(recorder.messages.isEmpty)
     // Following payloads are unaffected
     send(sysEx7(status: 0, [1]))
-    #expect(receiver.sysExPayloads == [[1]])
+    #expect(recorder.sysExPayloads == [[1]])
   }
 
   @Test func `SysEx7 invalid status is ignored`() {
     send(sysEx7(status: 4, [1, 2]))
-    #expect(receiver.received.isEmpty)
+    #expect(recorder.messages.isEmpty)
   }
 
   @Test func `SysEx7 payload of maximum size is delivered`() {
-    let payload = (0..<midi.maxSysExSize).map { UInt8($0 & 0x7F) }
+    let payload = (0..<midi.configuration.maxSysExSize).map { UInt8($0 & 0x7F) }
     send(sysEx7(payload: payload))
-    #expect(receiver.sysExPayloads == [payload])
+    #expect(recorder.sysExPayloads == [payload])
   }
 
   @Test mutating func `Max SysEx size is configurable`() {
-    midi = MIDI(clientName: "", uniqueId: uniqueId, midiProto: .v2_0, maxSysExSize: 4)
-    midi.receiver = receiver
+    midi = MIDI(configuration: .init(clientName: "", uniqueId: uniqueId, midiProto: .v2_0, maxSysExSize: 4))
+    recorder.attach(to: midi)
     parser = .init(midi: midi)
     send(sysEx7(payload: [1, 2, 3, 4]) + sysEx7(payload: [1, 2, 3, 4, 5]))
-    #expect(receiver.sysExPayloads == [[1, 2, 3, 4]])
+    #expect(recorder.sysExPayloads == [[1, 2, 3, 4]])
     send(sysEx8(stream: 1, payload: [5, 6, 7, 8]) + sysEx8(stream: 1, payload: [5, 6, 7, 8, 9]))
-    #expect(receiver.sysEx8Payloads == [[5, 6, 7, 8]])
+    #expect(recorder.sysEx8Payloads == [[5, 6, 7, 8]])
   }
 
   @Test func `SysEx7 oversized payload is dropped`() {
-    let payload = [UInt8](repeating: 0x11, count: midi.maxSysExSize + 1)
+    let payload = [UInt8](repeating: 0x11, count: midi.configuration.maxSysExSize + 1)
     send(sysEx7(payload: payload) + [UInt32(0x20_90_3C_40)])
-    #expect(receiver.received == ["noteOn 60 64"])
+    #expect(recorder.messages == [.noteOn1(0, 60, 64)])
     #expect(!parser.isInSysEx(group: 0))
     // The next payload is delivered
     send(sysEx7(payload: [1, 2]))
-    #expect(receiver.sysExPayloads == [[1, 2]])
+    #expect(recorder.sysExPayloads == [[1, 2]])
   }
 
   @Test func `SysEx7 group filter`() {
     midi.groupFilter = 1
     send(sysEx7(group: 0, payload: [1]) + sysEx7(group: 1, payload: [2]))
-    #expect(receiver.sysExPayloads == [[2]])
-    #expect(receiver.receivedGroups == [1])
+    #expect(recorder.sysExPayloads == [[2]])
+    #expect(recorder.groups == [1])
   }
 
   @Test func `SysEx7 ignores channel filter`() {
     midi.channelFilter = 5
     send(sysEx7(payload: [1]))
-    #expect(receiver.sysExPayloads == [[1]])
+    #expect(recorder.sysExPayloads == [[1]])
   }
 
-  @Test func `SysEx7 state is tracked without receiver`() {
-    midi.receiver = nil
+  @Test func `SysEx7 state is tracked without consumers`() {
+    midi.onEvent = nil
     send(sysEx7(status: 1, [1, 2]))
     #expect(parser.isInSysEx(group: 0))
-    midi.receiver = receiver
+    recorder.attach(to: midi)
     send(sysEx7(status: 3, [3]))
-    #expect(receiver.sysExPayloads == [[1, 2, 3]])
+    #expect(recorder.sysExPayloads == [[1, 2, 3]])
   }
 
   @Test func `SysEx7 does not update endpoint info`() {
@@ -596,27 +643,27 @@ struct MIDI2ParserTests {
 
   @Test func `SysEx8 complete message`() {
     send(sysEx8(stream: 7, status: 0, [0x7E, 0x7F, 0x06, 0x01]))
-    #expect(receiver.received == ["systemExclusive8 4 stream 7"])
-    #expect(receiver.sysEx8Payloads == [[0x7E, 0x7F, 0x06, 0x01]])
-    #expect(receiver.receivedGroups == [0])
+    #expect(recorder.messages == [.systemExclusive8(streamID: 7, data: [0x7E, 0x7F, 0x06, 0x01])])
+    #expect(recorder.sysEx8Payloads == [[0x7E, 0x7F, 0x06, 0x01]])
+    #expect(recorder.groups == [0])
     #expect(!parser.isInSysEx8(group: 0, stream: 7))
   }
 
   @Test func `SysEx8 complete message sizes`() {
     let full = Array(UInt8(1)...UInt8(13))
     send(sysEx8(status: 0, []) + sysEx8(status: 0, [0x42]) + sysEx8(status: 0, full))
-    #expect(receiver.sysEx8Payloads == [[], [0x42], full])
+    #expect(recorder.sysEx8Payloads == [[], [0x42], full])
   }
 
   @Test func `SysEx8 passes eight bit data`() {
     let payload: [UInt8] = [0x00, 0x7F, 0x80, 0xAA, 0xFF, 0xF7, 0xF0]
     send(sysEx8(payload: payload))
-    #expect(receiver.sysEx8Payloads == [payload])
+    #expect(recorder.sysEx8Payloads == [payload])
   }
 
   @Test func `SysEx8 start continue end`() {
     send(sysEx8(status: 1, Array(1...13)) + sysEx8(status: 2, Array(14...26)) + sysEx8(status: 3, [27, 28]))
-    #expect(receiver.sysEx8Payloads == [Array(1...28)])
+    #expect(recorder.sysEx8Payloads == [Array(1...28)])
   }
 
   @Test func `SysEx8 spanning packets`() {
@@ -626,7 +673,7 @@ struct MIDI2ParserTests {
     #expect(parser.isInSysEx8(group: 0, stream: 3))
     send(sysEx8(stream: 3, status: 3, [4]))
     #expect(!parser.isInSysEx8(group: 0, stream: 3))
-    #expect(receiver.sysEx8Payloads == [[1, 2, 3, 4]])
+    #expect(recorder.sysEx8Payloads == [[1, 2, 3, 4]])
   }
 
   @Test func `SysEx8 interleaved streams`() {
@@ -635,8 +682,9 @@ struct MIDI2ParserTests {
          sysEx8(stream: 1, status: 2, [2]) +
          sysEx8(stream: 2, status: 3, [20]) +
          sysEx8(stream: 1, status: 3, [3]))
-    #expect(receiver.received == ["systemExclusive8 2 stream 2", "systemExclusive8 3 stream 1"])
-    #expect(receiver.sysEx8Payloads == [[10, 20], [1, 2, 3]])
+    #expect(recorder.messages == [.systemExclusive8(streamID: 2, data: [10, 20]),
+                                  .systemExclusive8(streamID: 1, data: [1, 2, 3])])
+    #expect(recorder.sysEx8Payloads == [[10, 20], [1, 2, 3]])
   }
 
   @Test func `SysEx8 same stream on different groups`() {
@@ -644,8 +692,8 @@ struct MIDI2ParserTests {
          sysEx8(group: 2, stream: 5, status: 1, [10]) +
          sysEx8(group: 1, stream: 5, status: 3, [2]) +
          sysEx8(group: 2, stream: 5, status: 3, [20]))
-    #expect(receiver.sysEx8Payloads == [[1, 2], [10, 20]])
-    #expect(receiver.receivedGroups == [1, 2])
+    #expect(recorder.sysEx8Payloads == [[1, 2], [10, 20]])
+    #expect(recorder.groups == [1, 2])
   }
 
   @Test func `SysEx7 and SysEx8 interleaved`() {
@@ -654,24 +702,25 @@ struct MIDI2ParserTests {
          [UInt32(0x20_90_3C_40)] +
          sysEx7(status: 3, [3]) +
          sysEx8(status: 3, [30]))
-    #expect(receiver.received == ["noteOn 60 64", "systemExclusive 3", "systemExclusive8 3 stream 0"])
-    #expect(receiver.sysExPayloads == [[1, 2, 3]])
-    #expect(receiver.sysEx8Payloads == [[10, 20, 30]])
+    #expect(recorder.messages == [.noteOn1(0, 60, 64), .systemExclusive(data: [1, 2, 3]),
+                                  .systemExclusive8(streamID: 0, data: [10, 20, 30])])
+    #expect(recorder.sysExPayloads == [[1, 2, 3]])
+    #expect(recorder.sysEx8Payloads == [[10, 20, 30]])
   }
 
   @Test func `SysEx8 continue and end without start are ignored`() {
     send(sysEx8(status: 2, [1, 2]) + sysEx8(status: 3, [3]))
-    #expect(receiver.received.isEmpty)
+    #expect(recorder.messages.isEmpty)
   }
 
   @Test func `SysEx8 start while active drops previous`() {
     send(sysEx8(status: 1, [1]) + sysEx8(status: 1, [2]) + sysEx8(status: 3, [3]))
-    #expect(receiver.sysEx8Payloads == [[2, 3]])
+    #expect(recorder.sysEx8Payloads == [[2, 3]])
   }
 
   @Test func `SysEx8 complete while active drops previous`() {
     send(sysEx8(status: 1, [1]) + sysEx8(status: 0, [2]))
-    #expect(receiver.sysEx8Payloads == [[2]])
+    #expect(recorder.sysEx8Payloads == [[2]])
     #expect(!parser.isInSysEx8(group: 0, stream: 0))
   }
 
@@ -680,20 +729,20 @@ struct MIDI2ParserTests {
     send(sysEx8(status: 0, count: 0, []))
     // A count of 15 is larger than the 14 bytes available
     send(sysEx8(status: 1, [1]) + sysEx8(status: 2, count: 15, Array(2...14)) + sysEx8(status: 3, [15]))
-    #expect(receiver.received.isEmpty)
+    #expect(recorder.messages.isEmpty)
     // Following payloads are unaffected
     send(sysEx8(status: 0, [1]))
-    #expect(receiver.sysEx8Payloads == [[1]])
+    #expect(recorder.sysEx8Payloads == [[1]])
   }
 
   @Test func `SysEx8 invalid status is ignored`() {
     send(sysEx8(status: 4, [1, 2]) + sysEx8(status: 0xF, [3]))
-    #expect(receiver.received.isEmpty)
+    #expect(recorder.messages.isEmpty)
   }
 
   @Test func `SysEx8 mixed data set is skipped`() {
     send(sysEx8(status: 8, Array(1...13)) + sysEx8(status: 9, Array(1...13)) + sysEx8(status: 0, [1]))
-    #expect(receiver.received == ["systemExclusive8 1 stream 0"])
+    #expect(recorder.messages == [.systemExclusive8(streamID: 0, data: [1])])
   }
 
   @Test func `SysEx8 pool exhaustion drops new payload`() {
@@ -706,7 +755,7 @@ struct MIDI2ParserTests {
     words += sysEx8(stream: extra, status: 1, [1]) + sysEx8(stream: extra, status: 2, [2]) +
       sysEx8(stream: extra, status: 3, [3])
     send(words)
-    #expect(receiver.received.isEmpty)
+    #expect(recorder.messages.isEmpty)
     #expect(!parser.isInSysEx8(group: 0, stream: extra))
 
     // The streams that started are unaffected
@@ -715,7 +764,7 @@ struct MIDI2ParserTests {
       words += sysEx8(stream: stream, status: 3, [100])
     }
     send(words)
-    #expect(receiver.sysEx8Payloads == (0..<UInt8(MIDI.defaultMaxSysEx8PoolSize)).map { [$0, 100] })
+    #expect(recorder.sysEx8Payloads == (0..<UInt8(MIDI.defaultMaxSysEx8PoolSize)).map { [$0, 100] })
   }
 
   @Test func `SysEx8 freed buffer is reused`() {
@@ -727,46 +776,47 @@ struct MIDI2ParserTests {
     words += sysEx8(stream: 0, status: 3, [])
     words += sysEx8(stream: 200, status: 1, [1]) + sysEx8(stream: 200, status: 3, [2])
     send(words)
-    #expect(receiver.received == ["systemExclusive8 1 stream 0", "systemExclusive8 2 stream 200"])
-    #expect(receiver.sysEx8Payloads == [[0], [1, 2]])
+    #expect(recorder.messages == [.systemExclusive8(streamID: 0, data: [0]),
+                                  .systemExclusive8(streamID: 200, data: [1, 2])])
+    #expect(recorder.sysEx8Payloads == [[0], [1, 2]])
   }
 
   @Test func `SysEx8 payload of maximum size is delivered`() {
-    let payload = (0..<midi.maxSysExSize).map { UInt8($0 & 0xFF) }
+    let payload = (0..<midi.configuration.maxSysExSize).map { UInt8($0 & 0xFF) }
     send(sysEx8(payload: payload))
-    #expect(receiver.sysEx8Payloads == [payload])
+    #expect(recorder.sysEx8Payloads == [payload])
   }
 
   @Test func `SysEx8 oversized payload is dropped`() {
-    let payload = [UInt8](repeating: 0x99, count: midi.maxSysExSize + 1)
+    let payload = [UInt8](repeating: 0x99, count: midi.configuration.maxSysExSize + 1)
     send(sysEx8(stream: 9, payload: payload) + [UInt32(0x20_90_3C_40)])
-    #expect(receiver.received == ["noteOn 60 64"])
+    #expect(recorder.messages == [.noteOn1(0, 60, 64)])
     #expect(!parser.isInSysEx8(group: 0, stream: 9))
     // The next payload is delivered
     send(sysEx8(stream: 9, payload: [1, 2]))
-    #expect(receiver.sysEx8Payloads == [[1, 2]])
+    #expect(recorder.sysEx8Payloads == [[1, 2]])
   }
 
   @Test func `SysEx8 group filter`() {
     midi.groupFilter = 1
     send(sysEx8(group: 0, payload: [1]) + sysEx8(group: 1, payload: [2]))
-    #expect(receiver.sysEx8Payloads == [[2]])
-    #expect(receiver.receivedGroups == [1])
+    #expect(recorder.sysEx8Payloads == [[2]])
+    #expect(recorder.groups == [1])
   }
 
   @Test func `SysEx8 ignores channel filter`() {
     midi.channelFilter = 5
     send(sysEx8(payload: [1]))
-    #expect(receiver.sysEx8Payloads == [[1]])
+    #expect(recorder.sysEx8Payloads == [[1]])
   }
 
-  @Test func `SysEx8 state is tracked without receiver`() {
-    midi.receiver = nil
+  @Test func `SysEx8 state is tracked without consumers`() {
+    midi.onEvent = nil
     send(sysEx8(stream: 4, status: 1, [1, 2]))
     #expect(parser.isInSysEx8(group: 0, stream: 4))
-    midi.receiver = receiver
+    recorder.attach(to: midi)
     send(sysEx8(stream: 4, status: 3, [3]))
-    #expect(receiver.sysEx8Payloads == [[1, 2, 3]])
+    #expect(recorder.sysEx8Payloads == [[1, 2, 3]])
   }
 
   @Test func `SysEx8 does not update endpoint info`() {
@@ -774,60 +824,5 @@ struct MIDI2ParserTests {
     send(sysEx8(group: 4, payload: [1, 2, 3]), source: source)
     #expect(midi.groups[source] == nil)
     #expect(midi.channels[source] == nil)
-  }
-
-  final class DummyReceiver: MorkAndMIDI.ReceiverWithDefaults {}
-
-  @Test func `Receiver protocol default stubs`() {
-    let dummy = DummyReceiver()
-    midi.receiver = dummy
-    // MIDI 1 channel voice msgs
-    packetBuilder.append(UInt32(0x21_81_01_02))
-    packetBuilder.append(UInt32(0x21_92_03_04))
-    packetBuilder.append(UInt32(0x21_A3_05_06))
-    packetBuilder.append(UInt32(0x21_B4_07_08))
-    packetBuilder.append(UInt32(0x21_C5_09_0A))
-    packetBuilder.append(UInt32(0x21_D6_0B_0C))
-    packetBuilder.append(UInt32(0x21_E7_0D_0E))
-
-    // MIDI 1 system msgs
-    packetBuilder.append(UInt32(0x10_F1_01_02))
-    packetBuilder.append(UInt32(0x10_F2_03_04))
-    packetBuilder.append(UInt32(0x10_F3_05_06))
-    packetBuilder.append(UInt32(0x10_F6_07_08))
-    packetBuilder.append(UInt32(0x10_F8_09_0A))
-    packetBuilder.append(UInt32(0x10_FA_0B_0C))
-    packetBuilder.append(UInt32(0x10_FB_0D_0E))
-    packetBuilder.append(UInt32(0x10_FC_0F_10))
-    packetBuilder.append(UInt32(0x10_FE_11_12))
-    packetBuilder.append(UInt32(0x10_FF_13_14))
-
-    // MIDI 2 channel voice msgs
-    packetBuilder.append(UInt32(0x41_81_01_02), UInt32(0x12_34_56_78))
-    packetBuilder.append(UInt32(0x41_92_03_04), UInt32(0x23_45_67_89))
-    packetBuilder.append(UInt32(0x41_A3_04_FF), UInt32(0xFF_FF_FF_FF))
-    packetBuilder.append(UInt32(0x41_B4_05_08), UInt32(0x12_34_56_78))
-    packetBuilder.append(UInt32(0x41_C5_09_FF), UInt32(0xFF_FF_FF_FF))
-    packetBuilder.append(UInt32(0x41_C5_01_00), UInt32(0xFF_FF_FF_FF))
-    packetBuilder.append(UInt32(0x41_D6_0B_0C), UInt32(0x12_34_56_78))
-    packetBuilder.append(UInt32(0x41_E7_0D_0E), UInt32(0x00_00_00_07))
-
-    packetBuilder.append(UInt32(0x41_08_0D_0E), UInt32(0x00_00_00_07))
-    packetBuilder.append(UInt32(0x41_18_0D_0E), UInt32(0x00_00_00_07))
-    packetBuilder.append(UInt32(0x41_28_0D_0E), UInt32(0x00_00_00_07))
-    packetBuilder.append(UInt32(0x41_38_0D_0E), UInt32(0x00_00_00_07))
-    packetBuilder.append(UInt32(0x41_48_0D_0E), UInt32(0x00_00_00_07))
-    packetBuilder.append(UInt32(0x41_58_0D_0E), UInt32(0xFF_12_34_07))
-    packetBuilder.append(UInt32(0x41_68_0D_0E), UInt32(0xFF_12_34_07))
-
-    // MIDI 2 per-note management
-    packetBuilder.append(UInt32(0x41_F0_11_32), UInt32(0x56_78_9A_BC))
-    packetBuilder.append(UInt32(0x41_F0_12_33), UInt32(0x56_78_9A_BC))
-    packetBuilder.append(UInt32(0x41_F0_13_34), UInt32(0x56_78_9A_BC))
-    packetBuilder.append(UInt32(0x41_F0_14_35), UInt32(0x56_78_9A_BC))
-
-    packetBuilder.withUnsafePointer { pointer in
-      parser.parse(source: 456, words: pointer.words())
-    }
   }
 }

@@ -39,6 +39,11 @@ struct SysExBuffer: Sendable {
     return buffer
   }
 
+  /// A copy of the payload bytes collected so far, sized to fit. Delivering a copy (rather than `bytes`) keeps the
+  /// buffer's large reserved storage uniquely referenced even when a consumer keeps the payload, so the storage is
+  /// never reallocated.
+  var payloadCopy: [UInt8] { bytes.withUnsafeBufferPointer { Array($0) } }
+
   /// Begin collecting a new SysEx payload, reusing the buffer's storage
   mutating func start() {
     active = true

@@ -28,7 +28,7 @@ final class MIDIHarness {
   var client: MIDIClientRef = .init()
   var source1: MIDIEndpointRef = .init()
   var source2: MIDIEndpointRef = .init()
-  let receiver = TestReceiver()
+  let recorder = EventRecorder()
   let monitor = TestMonitor()
 
   init() async {
@@ -46,7 +46,7 @@ final class MIDIHarness {
     if midi != nil {
       midi.stop()
       midi.monitor = nil
-      midi.receiver = nil
+      midi.onEvent = nil
     }
   }
 
@@ -55,9 +55,9 @@ final class MIDIHarness {
       midi.stop()
       midi = nil
     }
-    midi = MIDI(clientName: clientName, uniqueId: uniqueId, midiProto: midiProto)
+    midi = MIDI(configuration: .init(clientName: clientName, uniqueId: uniqueId, midiProto: midiProto))
     midi.monitor = monitor
-    midi.receiver = receiver
+    recorder.attach(to: midi)
   }
 
   func createSource1(midiProtocol: MIDIProtocolID = ._2_0) async {
@@ -186,7 +186,7 @@ protocol MIDITestSuite {
 extension MIDITestSuite {
 
   var uniqueId: MIDIUniqueID { harness.uniqueId }
-  var receiver: TestReceiver { harness.receiver }
+  var recorder: EventRecorder { harness.recorder }
   var monitor: TestMonitor { harness.monitor }
 
   var midi: MIDI! {

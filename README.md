@@ -15,7 +15,7 @@ Supports both MIDI v1 and MIDI v2 messaging with independent parsers.
 # Features
 
 This package basically sets up MIDI and connects to all available inputs it finds. Connection state can be monitored by
-installing a `Monitor` instance, and actual MIDI commands can be observed by installing a `Receiver` instance.
+installing a `Monitor` instance, and actual MIDI commands arrive as `MIDIEvent` values (see below).
 Everything else should be handled automatically by the package.
 
 # Limitations
@@ -26,15 +26,18 @@ If you want more than one -- or you want finer control over port creation -- con
 
 # To Use
 
-Create a new MIDI instance passing in a name to use for the endpoints that it will create, and a unique ID that will be
-assigned to the endpoints:
+Create a new MIDI instance from a `MIDI.Configuration` holding a name to use for the endpoints that it will create, and
+a unique ID that will be assigned to the endpoints:
 
 ```swift
-let midi = MIDI(clientName: "Na-Nu Na-Nu", uniqueId: 12_345,  midiProto: .v1_0)
+let midi = MIDI(configuration: .init(clientName: "Na-Nu Na-Nu", uniqueId: 12_345, midiProto: .v2_0))
 midi.monitor = my_monitor
-midi.receiver = my_receiver
+midi.onEvent = { event in /* called on CoreMIDI's receive thread */ }
 midi.start()
 ```
+
+The configuration also sets the quarantine period for new connections, the SysEx limits, and the capacity of the
+optional real-time event queue.
 
 Ideally, this `uniqueId` value will actually be unique to your MIDI network. However, there is no way to
 guarantee that so instead one should check `MIDI.ourUniqueId` once a `Monitor` receives `didInitialize`.
@@ -54,23 +57,52 @@ The _legacy_ mode is probably the safest for now as it has had the most testing 
 
 # Processing MIDI Messages
 
-The `Receiver` protocol defines functions that will be called for MIDI commands that arrive over USB or the network.
-Since they are all optional, you only need to implement the commands you want.
+Every incoming message is delivered as a `MIDIEvent`, which holds the `source` endpoint, the CoreMIDI `timestamp`, the
+UMP `group` (always 0 for MIDI 1.0 byte streams), and the `message` itself. `MIDIMessage` is an enum with one case per
+kind of message, whether it arrived as a MIDI 1.0 or a MIDI 2.0 message:
 
-Use `MIDI.channelFilter` and `MIDI.groupFilter` to limit the messages delivered to the receiver (-1, the default,
-accepts everything).
+```swift
+switch event.message {
+case let .noteOn(_, note, velocity, _): synth.start(note: note.value, velocity: velocity.midi1NoteOn.value)
+case let .noteOff(_, note, _, _): synth.stop(note: note.value)
+case let .controlChange(channel, controller, value): ...
+default: break
+}
+```
+
+Values whose resolution differs between the two protocols (`Velocity`, `ControlValue`, `PitchBend`) hold the MIDI 2.0
+value and offer `.midi1` views, converted per the MIDI 2.0 specification. A MIDI 1.0 note-on with a velocity of 0 is
+delivered as a `noteOff`. Since a MIDI 2.0 note-on may have a velocity that becomes 0 in MIDI 1.0, use
+`velocity.midi1NoteOn` (never less than 1) when passing a note-on velocity to a MIDI 1.0 consumer.
+
+There are three ways to receive events, which may be used together:
+
+* `MIDI.onEvent` -- a closure called directly on CoreMIDI's high-priority receive thread for the lowest latency.
+* `MIDI.eventQueue` -- a lock-free queue for a single real-time consumer such as an audio render callback, which can
+  call `drain(through:)` with the render timestamp. It only exists when `Configuration.eventQueueCapacity` is positive,
+  and never holds SysEx messages, since freeing their payloads is not real-time safe.
+* `MIDI.events(bufferingPolicy:)` -- an `AsyncStream` for consumers that are not real-time, such as UI or logging. Each
+  call returns a new stream.
+
+```swift
+for await event in midi.events() {
+  print(event.message)
+}
+```
+
+Use `MIDI.channelFilter` and `MIDI.groupFilter` to limit the messages delivered (-1, the default, accepts everything).
 
 ## System Exclusive (SysEx)
 
 SysEx payloads are collected -- even when they span multiple packets -- and delivered once they are complete:
 
-* `Receiver.systemExclusive` receives 7-bit SysEx payloads, from MIDI 1.0 byte streams (`MIDIProto.legacy`) or from
+* `MIDIMessage.systemExclusive` holds a 7-bit SysEx payload, from MIDI 1.0 byte streams (`MIDIProto.legacy`) or from
   UMP SysEx7 (Data 64-bit) messages (`MIDIProto.v1_0` and `MIDIProto.v2_0`). The payload excludes the 0xF0 and 0xF7
   markers.
-* `Receiver.systemExclusive8` receives 8-bit SysEx8 (UMP Data 128-bit) payloads along with their stream ID.
+* `MIDIMessage.systemExclusive8` holds an 8-bit SysEx8 (UMP Data 128-bit) payload along with its stream ID.
 
-Payloads are limited to `MIDI.maxSysExSize` bytes (16K by default; set with the `maxSysExSize` parameter of
-`MIDI.init`); larger payloads are dropped, as are payloads that are not terminated properly. Each connection reserves
+Payloads are limited to `Configuration.maxSysExSize` bytes (16K by default); larger payloads are dropped, as are
+payloads that are not terminated properly. Each connection reserves
 storage for payloads of this size up front -- one buffer for `MIDIProto.legacy` and 24 buffers otherwise -- so keep
 the limit modest. Up to 8 SysEx8 payloads may be in progress at the same time per connection. Currently, UMP Mixed Data Set messages are not
 supported and are ignored.
@@ -99,13 +131,14 @@ struct ConnectionsView: View {
 
 # Concurrency
 
-The package builds in Swift 6 language mode with complete strict concurrency checking, and requires iOS 17 / macOS 14.
+The package builds in Swift 6 language mode with complete strict concurrency checking, and requires iOS 18 / macOS 15.
 
 * `MIDI` is `Sendable` and may be used from any thread. Only `start()` must be called on the main actor.
-* `Receiver` methods are called directly on CoreMIDI's high-priority receive thread, so MIDI messages arrive with as
-  little latency as possible. The protocol therefore requires `Sendable`: protect any mutable state (for example with
-  `OSAllocatedUnfairLock`), keep the work short, and never block. If a receiver wraps an audio API that is safe to call
-  from any thread but is not marked `Sendable`, `@unchecked Sendable` is the appropriate escape hatch.
+* `MIDI.onEvent` is called directly on CoreMIDI's high-priority receive thread, so MIDI messages arrive with as
+  little latency as possible. The closure is therefore `@Sendable`: protect any mutable state (for example with
+  `OSAllocatedUnfairLock`), keep the work short, and never block.
+* `MIDI.eventQueue` takes no locks and never allocates on the consumer side, so it is safe to drain from an audio
+  render callback. Only one thread at a time may consume from it.
 * `Monitor` is a `@MainActor` protocol. Events are delivered asynchronously on the main actor in the order they occurred,
   so a monitor can update UI state directly with no locking.
 * `MIDI.status` is updated on the main actor; `MIDI.channels`, `MIDI.groups`, and `MIDI.activeConnections` are

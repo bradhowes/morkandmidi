@@ -16,8 +16,8 @@ extension CoreMIDITests {
     }
 
     @Test func `Empty client name`() {
-      midi = MIDI(clientName: "", uniqueId: uniqueId, midiProto: .legacy)
-      #expect(midi.clientName.count == 0)
+      midi = MIDI(configuration: .init(clientName: "", uniqueId: uniqueId, midiProto: .legacy))
+      #expect(midi.configuration.clientName.isEmpty)
     }
 
     @Test func `Initial state before start`() {
