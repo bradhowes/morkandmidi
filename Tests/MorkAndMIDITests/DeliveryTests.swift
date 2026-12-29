@@ -37,7 +37,7 @@ struct DeliveryTests {
     #expect(makeMIDI(eventQueueCapacity: 100).eventQueue?.capacity == 128)
   }
 
-  @Test func `Event queue receives events but not SysEx`() {
+  @Test func `Event queue receives all events including SysEx`() {
     let midi = makeMIDI(eventQueueCapacity: 16)
     let parser = MIDI2Parser(midi: midi)
     send([noteOn] + sysEx + [noteOn], to: parser, timestamp: 42)
@@ -47,7 +47,7 @@ struct DeliveryTests {
     }
     var drained = [MIDIEvent]()
     queue.drain(through: 42) { drained.append($0) }
-    #expect(drained.map(\.message) == [.noteOn1(1, 60, 64), .noteOn1(1, 60, 64)])
+    #expect(drained.map(\.message) == [.noteOn1(1, 60, 64), .systemExclusive(data: [1, 2]), .noteOn1(1, 60, 64)])
     #expect(drained.allSatisfy { $0.timestamp == 42 })
   }
 
@@ -76,6 +76,7 @@ struct DeliveryTests {
     }
     #expect(streamed == expected)
     #expect(midi.eventQueue?.pop()?.message == expected[0])
+    #expect(midi.eventQueue?.pop()?.message == expected[1])
     #expect(midi.eventQueue?.pop() == nil)
   }
 

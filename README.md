@@ -81,8 +81,9 @@ There are three ways to receive events, which may be used together:
 
 * `MIDI.onEvent` -- a closure called directly on CoreMIDI's high-priority receive thread for the lowest latency.
 * `MIDI.eventQueue` -- a lock-free queue for a single real-time consumer such as an audio render callback, which can
-  call `drain(through:)` with the render timestamp. It only exists when `Configuration.eventQueueCapacity` is positive,
-  and never holds SysEx messages, since freeing their payloads is not real-time safe.
+  call `drain(through:)` with the render timestamp. It only exists when `Configuration.eventQueueCapacity` is positive.
+  It holds SysEx messages too: their payloads are released later on CoreMIDI's thread rather than the consumer's, as
+  long as the consumer lets go of each event before taking the next one.
 * `MIDI.events(bufferingPolicy:)` -- an `AsyncStream` for consumers that are not real-time, such as UI or logging. Each
   call returns a new stream.
 
@@ -168,6 +169,84 @@ The package builds in Swift 6 language mode with complete strict concurrency che
 * `MIDI.status` is updated on the main actor; `MIDI.channels`, `MIDI.groups`, and `MIDI.activeConnections` are
   thread-safe snapshots that can be read from anywhere.
 * `MIDI.connectionFilter` is called on an internal queue and must be `@Sendable`.
+
+# Migrating from 6.x
+
+Version 7 replaces the `Receiver` and `Monitor` protocols with values and streams, so code using 6.x needs changes. The
+minimum OS versions are now iOS 18 / macOS 15.
+
+## Creating and starting
+
+| 6.x | 7.x |
+| --- | --- |
+| `MIDI(clientName:uniqueId:midiProto:...)` | `MIDI(configuration: .init(clientName:uniqueId:midiProto:...))` |
+| `midi.start()` returns `Bool` | `try midi.start()` throws a `MIDIError` |
+| `midi.connect(to:)` returns `Bool` | `try midi.connect(to:)` throws a `MIDIError` saying why |
+| `midi.client`, `midi.inputPort` | No longer public; use `isRunning`, `model`, and `manufacturer` |
+| `midi.updateEndpointInfo(...)` | No longer public; it is only used by the parsers |
+
+`start()` throws `MIDIError.alreadyRunning` when called on a running instance, where 6.x returned `false`.
+
+## Receiving messages
+
+Set `midi.onEvent` instead of `midi.receiver`, and switch over `event.message` instead of implementing `Receiver` or
+`ReceiverWithDefaults` methods. The closure is held strongly, unlike the 6.x receiver, which was held weakly and stopped
+receiving if nothing else retained it.
+
+```swift
+// 6.x
+final class Synth: ReceiverWithDefaults {
+  func noteOn(source: MIDIUniqueID, note: UInt8, velocity: UInt8, group: UInt8, channel: UInt8) { ... }
+  func noteOn2(source: MIDIUniqueID, note: UInt8, velocity: UInt16, group: UInt8, channel: UInt8,
+               attributeType: UInt8, attributeData: UInt16) { ... }
+}
+midi.receiver = synth
+
+// 7.x
+midi.onEvent = { event in
+  if case let .noteOn(channel, note, velocity, _) = event.message {
+    synth.noteOn(note: note.value, velocity: velocity.midi1NoteOn.value, channel: channel.value)
+  }
+}
+```
+
+* MIDI 1.0 and MIDI 2.0 versions of a message are now one case: `noteOn` and `noteOn2` both arrive as `.noteOn`, with
+  values such as `Velocity` offering `.midi1` and `.midi2` views. In 6.x, the MIDI 1.0 methods stopped firing on a
+  `MIDIProto.v2_0` port, because CoreMIDI converts MIDI 1.0 sources to MIDI 2.0 messages there. In 7.x the same case
+  arrives either way.
+* Method names map to cases: `pitchBendChange` becomes `.pitchBend`, `startCurrentSequence` becomes `.start`,
+  `continueCurrentSequence` becomes `.continue`, `stopCurrentSequence` becomes `.stop`, and `perNotePitchBendChange`
+  becomes `.perNotePitchBend`.
+* A MIDI 1.0 note-on with a velocity of 0 now arrives as `.noteOff`.
+* The source, group, and timestamp are on `MIDIEvent` rather than passed to each method. The timestamp was not
+  available in 6.x.
+* Channels, groups, and data bytes are `UInt4`, `UInt7`, and `UInt14` values rather than `UInt8`; use `.value` for
+  the underlying integer.
+* For a real-time consumer such as an audio render callback, set `Configuration.eventQueueCapacity` and drain
+  `midi.eventQueue`. For UI or logging, iterate `midi.events()`.
+
+## Filtering
+
+| 6.x | 7.x |
+| --- | --- |
+| `midi.channelFilter = -1` (all channels) | `midi.channelFilter = nil` |
+| `midi.groupFilter = -1` (all groups) | `midi.groupFilter = nil` |
+| `midi.channels`, `midi.groups` hold `Int` values, with group -1 for MIDI 1.0 | They hold `UInt4` values, with no group entry for MIDI 1.0 |
+
+## Monitoring connections
+
+Remove `midi.monitor` and the `Monitor` or `MonitorWithDefaults` conformance. Use `midi.status` for the current state and
+`midi.connectionEvents()` for changes:
+
+| 6.x `Monitor` method | 7.x |
+| --- | --- |
+| `didStart()`, `didStop()` | `status.isRunning` |
+| `didConnect(to:)` | `ConnectionEvent.connected` |
+| `didUpdateConnections(connected:disappeared:)` | `ConnectionEvent.connected` and `.disconnected`, or `status.activeConnections` |
+| `didSee(uniqueId:group:channel:)` | `ConnectionEvent.activity`, or `status.sources` |
+| `willUpdateConnections()` | No replacement |
+| `didInitialize()`, `willUninitialize()` | No replacement; `start()` is synchronous and throws on failure |
+| `didCreate(inputPort:)`, `willDelete(inputPort:)` | No replacement; the input port is no longer public |
 
 
 [ci]: https://github.com/bradhowes/morkandmidi/actions/workflows/CI.yml

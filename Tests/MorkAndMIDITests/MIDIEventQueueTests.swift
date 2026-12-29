@@ -42,12 +42,55 @@ struct MIDIEventQueueTests {
     #expect(queue.pop()?.timestamp == 4)
   }
 
-  @Test func rejectsSystemExclusive() {
+  @Test func holdsSystemExclusive() {
     let queue = MIDIEventQueue(capacity: 4)
-    #expect(!queue.push(event(1, .systemExclusive(data: [1, 2, 3]))))
-    #expect(!queue.push(event(2, .systemExclusive8(streamID: 0, data: [1]))))
-    #expect(queue.count == 0)
-    #expect(queue.droppedCount == 0)
+    #expect(queue.push(event(1, .systemExclusive(data: [1, 2, 3]))))
+    #expect(queue.push(event(2, .systemExclusive8(streamID: 0, data: [1]))))
+    #expect(queue.pop()?.message == .systemExclusive(data: [1, 2, 3]))
+    #expect(queue.pop()?.message == .systemExclusive8(streamID: 0, data: [1]))
+    #expect(queue.pop() == nil)
+  }
+
+  @Test func consumedEventsAreReleasedByTheProducer() {
+    let queue = MIDIEventQueue(capacity: 4)
+    queue.push(event(1, .systemExclusive(data: [1])))
+    queue.push(event(2, .systemExclusive(data: [2])))
+    #expect(queue.unreleasedCount == 0)
+
+    // The consumer does not release what it pops
+    _ = queue.pop()
+    _ = queue.pop()
+    #expect(queue.unreleasedCount == 2)
+
+    // The producer releases consumed events when it pushes, except the one most recently popped
+    queue.push(event(3))
+    #expect(queue.unreleasedCount == 1)
+    _ = queue.pop()
+    queue.push(event(4))
+    #expect(queue.unreleasedCount == 1)
+  }
+
+  @Test func unreleasedEventsDoNotReduceCapacity() {
+    let queue = MIDIEventQueue(capacity: 2)
+    #expect(queue.push(event(1)))
+    #expect(queue.push(event(2)))
+    _ = queue.pop()
+    _ = queue.pop()
+    // Two events are waiting to be released, yet there is still room for `capacity` new ones
+    #expect(queue.push(event(3)))
+    #expect(queue.push(event(4)))
+    #expect(!queue.push(event(5)))
+    #expect(queue.pop()?.timestamp == 3)
+    #expect(queue.pop()?.timestamp == 4)
+  }
+
+  @Test func capacityOfOne() {
+    let queue = MIDIEventQueue(capacity: 1)
+    for timestamp in 1...5 {
+      #expect(queue.push(event(MIDITimeStamp(timestamp))))
+      #expect(!queue.push(event(0)))
+      #expect(queue.pop()?.timestamp == MIDITimeStamp(timestamp))
+    }
   }
 
   @Test func drainStopsAtLaterTimestamp() {
@@ -64,23 +107,27 @@ struct MIDIEventQueueTests {
   @Test func concurrentProducerAndConsumer() {
     let queue = MIDIEventQueue(capacity: 64)
     let total = 100_000
+    // Every third event is a SysEx message, so payloads are retained and released across the two threads.
+    @Sendable func message(_ index: Int) -> MIDIMessage {
+      index % 3 == 0 ? .systemExclusive(data: [UInt8(index & 0x7F), UInt8((index >> 7) & 0x7F)]) : .timingClock
+    }
     let producer = Thread {
       var next = 0
       while next < total {
-        if queue.push(event(MIDITimeStamp(next))) { next += 1 }
+        if queue.push(event(MIDITimeStamp(next), message(next))) { next += 1 }
       }
     }
     producer.start()
 
-    var expected: MIDITimeStamp = 0
-    var outOfOrder = 0
+    var expected = 0
+    var mismatched = 0
     while expected < total {
       if let event = queue.pop() {
-        if event.timestamp != expected { outOfOrder += 1 }
+        if event.timestamp != MIDITimeStamp(expected) || event.message != message(expected) { mismatched += 1 }
         expected += 1
       }
     }
-    #expect(outOfOrder == 0)
+    #expect(mismatched == 0)
     #expect(queue.count == 0)
   }
 }

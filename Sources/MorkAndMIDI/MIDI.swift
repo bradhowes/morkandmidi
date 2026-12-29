@@ -12,7 +12,7 @@ import os
  - `onEvent` -- a closure called directly on CoreMIDI's high-priority receive thread, with no thread hop, so latency is
    as low as possible. It must be thread-safe and return quickly.
  - `eventQueue` -- a lock-free queue for a real-time consumer such as an audio render callback. Only present if
-   `Configuration.eventQueueCapacity` is positive. It never holds SysEx messages.
+   `Configuration.eventQueueCapacity` is positive.
  - `events(bufferingPolicy:)` -- an `AsyncStream` of events for consumers that are not real-time, such as UI or logging.
 
  Threading model:
@@ -73,7 +73,7 @@ public final class MIDI: Sendable {
   /// The settings of this instance. Negative sizes have been replaced with zero.
   public let configuration: Configuration
   /// Lock-free queue of incoming events for a single real-time consumer, such as an audio render callback. Present
-  /// only if `Configuration.eventQueueCapacity` is positive. SysEx messages are never added to it.
+  /// only if `Configuration.eventQueueCapacity` is positive.
   public let eventQueue: MIDIEventQueue?
   /// Observable view of the connection state for use on the main actor (e.g. SwiftUI). It is updated asynchronously
   /// shortly after the state changes.
@@ -113,8 +113,13 @@ public final class MIDI: Sendable {
     }
   }
 
-  public var client: MIDIClientRef { state.withLock { $0.client } }
-  public var inputPort: MIDIPortRef { state.withLock { $0.inputPort } }
+  /// The CoreMIDI client. Internal so that clients cannot dispose of it or change it behind the instance's back.
+  var client: MIDIClientRef { state.withLock { $0.client } }
+  /// The CoreMIDI input port, or an empty reference when not running. Internal for the same reason as `client`; use
+  /// `isRunning`, `model`, and `manufacturer` instead.
+  var inputPort: MIDIPortRef { state.withLock { $0.inputPort } }
+  /// The unique ID of the input port. Valid after `start()`; it differs from `Configuration.uniqueId` if that ID was
+  /// already in use.
   public var ourUniqueId: MIDIUniqueID { state.withLock { $0.ourUniqueId } }
 
   /// The channel that channel messages must be on to be delivered. When nil (the default), messages from all channels
