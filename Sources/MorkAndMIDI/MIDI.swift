@@ -394,8 +394,16 @@ connected: \(connected)
    Tear down MIDI plumbing.
    */
   deinit {
+    let (inputPort, eventStreams, connectionStreams) = state.withLock {
+      ($0.inputPort, $0.eventStreams, $0.connectionStreams)
+    }
+    // Close the input port if `stop()` was not called. Its callbacks hold `self` weakly, so they already do nothing,
+    // but the port and its connections would otherwise remain in CoreMIDI.
+    if inputPort != MIDIPortRef() {
+      MIDIPortDispose(inputPort)
+        .wasSuccessful(log, "MIDIPortDispose")
+    }
     // End the streams. Their termination handlers hold `self` weakly, so they do nothing now.
-    let (eventStreams, connectionStreams) = state.withLock { ($0.eventStreams, $0.connectionStreams) }
     eventStreams.forEach { $0.continuation.finish() }
     connectionStreams.forEach { $0.continuation.finish() }
   }
@@ -436,21 +444,22 @@ extension MIDI {
 extension MIDI {
 
   /**
-   Begin MIDI processing.
+   Begin MIDI processing: create the MIDI client and the input port, and connect to the available sources.
+
+   - throws: `MIDIError.alreadyRunning` if already running, `MIDIError.clientCreationFailed` or
+   `MIDIError.inputPortCreationFailed` if CoreMIDI fails
    */
   @MainActor
-  @discardableResult
-  public func start() -> Bool {
-    guard inputPort == MIDIPortRef() else { return false }
-    guard createClient() else { return false }
-    guard createInputPort() else { return false }
+  public func start() throws(MIDIError) {
+    guard inputPort == MIDIPortRef() else { throw .alreadyRunning }
+    try createClient()
+    try createInputPort()
     initializeInputPort()
     configureNetworkConnections()
     scheduleStatusUpdate()
     self.connectionQueue.async { [weak self] in
       self?.updateConnections()
     }
-    return true
   }
 
   /**
@@ -493,7 +502,7 @@ extension MIDI {
    - parameter group: the group number, or nil for a message from a MIDI 1.0 byte stream
    - parameter channel: the channel number
    */
-  public func updateEndpointInfo(uniqueId: MIDIUniqueID, group: UInt4?, channel: UInt4) {
+  func updateEndpointInfo(uniqueId: MIDIUniqueID, group: UInt4?, channel: UInt4) {
     let changed = state.withLock { state in
       guard state.groups[uniqueId] != group || state.channels[uniqueId] != channel else { return false }
       state.groups[uniqueId] = group
@@ -514,17 +523,20 @@ extension MIDI {
 
    - parameter uniqueId: the unique ID of the endpoint
    - parameter unchecked: if `true` then do not consult the `connectionFilter`
-   - returns: true if established
+   - throws: `MIDIError` describing why the connection was not made
    */
-  public func connect(to uniqueId: MIDIUniqueID, unchecked: Bool = false) -> Bool {
+  public func connect(to uniqueId: MIDIUniqueID, unchecked: Bool = false) throws(MIDIError) {
+    guard isRunning else { throw .notRunning }
     let endpoints = KnownSources.matching(uniqueId: uniqueId)
+    guard !endpoints.isEmpty else { throw .unknownSource(uniqueId) }
     guard endpoints.count == 1 else {
-      log.info("connect - invalid endpoints: \(endpoints.map(\.logInfo))")
-      return false
+      log.info("connect - multiple endpoints: \(endpoints.map(\.logInfo))")
+      throw .ambiguousSource(uniqueId)
     }
-    return connectionQueue.sync {
-      self.connectSource(endpoint: endpoints[0], unchecked: unchecked) != nil
+    let result: Result<MIDIEndpointRef, MIDIError> = connectionQueue.sync {
+      Result { () throws(MIDIError) in try self.connectSource(endpoint: endpoints[0], unchecked: unchecked) }
     }
+    _ = try result.get()
   }
 
   /**
@@ -559,7 +571,7 @@ extension MIDI {
   /**
    Create a new MIDI client to host all of the MIDI connections.
    */
-  func createClient() -> Bool {
+  func createClient() throws(MIDIError) {
     var client: MIDIClientRef = .init()
     let result = MIDIClientCreateWithBlock(clientName as CFString, &client) { [weak self] notificationPointer in
       guard let self = self else { return }
@@ -585,11 +597,11 @@ extension MIDI {
     }
 
     state.withLock { [client] in $0.client = client }
-    return result.wasSuccessful(log, "MIDIClientCreateWithBlock")
+    guard result.wasSuccessful(log, "MIDIClientCreateWithBlock") else { throw .clientCreationFailed(result) }
   }
 
-  func createInputPort() -> Bool {
-    guard inputPort == MIDIEndpointRef() else { return false }
+  func createInputPort() throws(MIDIError) {
+    guard inputPort == MIDIEndpointRef() else { throw .alreadyRunning }
     let client = self.client
     let inputPortName = inputPortName as CFString
     var inputPort: MIDIPortRef = .init()
@@ -634,8 +646,8 @@ extension MIDI {
       }
     }
 
+    guard result.wasSuccessful(log, "MIDIInputPortCreateWithProtocol") else { throw .inputPortCreationFailed(result) }
     state.withLock { [inputPort] in $0.inputPort = inputPort }
-    return result.wasSuccessful(log, "MIDIInputPortCreateWithProtocol")
   }
 }
 
@@ -663,7 +675,8 @@ extension MIDI {
 
     let ourUniqueId = self.ourUniqueId
     let sources = KnownSources.all.filter { $0.uniqueId != ourUniqueId }
-    let added = sources.compactMap { connectSource(endpoint: $0) }
+    // Sources that are already connected or rejected by the connection filter are skipped.
+    let added = sources.compactMap { try? connectSource(endpoint: $0) }
 
     let disappeared = Array(activeConnections.subtracting(sources.uniqueIds))
     let removed = disappeared.flatMap { disconnectSource(uniqueId: $0) }
@@ -680,20 +693,28 @@ extension MIDI {
     log.debug("activeConnections: \(activeConnections.map(\.asHex))")
   }
 
-  private func connectSource(endpoint: MIDIEndpointRef, unchecked: Bool = false) -> MIDIEndpointRef? {
+  /**
+   Connect to a source endpoint. Must be called on `connectionQueue`.
+
+   - parameter endpoint: the endpoint to connect to
+   - parameter unchecked: if `true` then do not consult the `connectionFilter`
+   - returns: the endpoint
+   - throws: `MIDIError` describing why the connection was not made
+   */
+  private func connectSource(endpoint: MIDIEndpointRef, unchecked: Bool = false) throws(MIDIError) -> MIDIEndpointRef {
     log.info("connectSource BEGIN - \(endpoint.logInfo)")
 
     let uniqueId = endpoint.uniqueId
-    guard uniqueId != ourUniqueId else { return nil }
+    guard uniqueId != ourUniqueId else { throw .ownEndpoint(uniqueId) }
 
     guard !activeConnections.contains(uniqueId) else {
       log.debug("connectSource END - endpoint \(endpoint.asHex) already connected")
-      return nil
+      throw .alreadyConnected(uniqueId)
     }
 
     guard unchecked || (connectionFilter?(uniqueId) ?? true) else {
       log.info("connectSource END - blocked by connectionFilter")
-      return nil
+      throw .rejectedByConnectionFilter(uniqueId)
     }
 
     log.info("connecting endpoint - \(endpoint.logInfo)")
@@ -703,8 +724,8 @@ extension MIDI {
     let connectionState = ConnectionState(parser: parser, quarantineDuration: configuration.quarantineDuration)
     state.withLock { $0.connectionState[endpoint] = connectionState }
 
-    let success = MIDIPortConnectSource(inputPort, endpoint, endpoint.refCon)
-      .wasSuccessful(log, "MIDIPortConnectSource")
+    let status = MIDIPortConnectSource(inputPort, endpoint, endpoint.refCon)
+    let success = status.wasSuccessful(log, "MIDIPortConnectSource")
     if success {
       // Record the connection before announcing it, so that `activeConnections` already holds it for consumers of the
       // event.
@@ -716,7 +737,8 @@ extension MIDI {
     }
 
     log.info("connectSource END - \(endpoint.logInfo): success: \(success)")
-    return success ? endpoint : nil
+    guard success else { throw .connectionFailed(uniqueId, status) }
+    return endpoint
   }
 
   private func disconnectSource(uniqueId: MIDIUniqueID) -> [MIDIEndpointRef] {

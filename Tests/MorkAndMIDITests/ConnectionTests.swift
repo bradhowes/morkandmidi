@@ -45,11 +45,11 @@ extension CoreMIDITests {
       }
     }
 
-    @Test func `Status reports running state`() async {
+    @Test func `Status reports running state`() async throws {
       await waitUntil(timeout: .seconds(5)) { midi.status.isRunning }
       midi.stop()
       await waitUntil(timeout: .seconds(5)) { !midi.status.isRunning }
-      midi.start()
+      try midi.start()
       await waitUntil(timeout: .seconds(5)) { midi.status.isRunning }
     }
 
@@ -79,12 +79,12 @@ extension CoreMIDITests {
         midi.disconnect(from: uniqueId)
       }
       await waitFor(.connected(uniqueId)) {
-        #expect(midi.connect(to: uniqueId))
+        #expect(throws: Never.self) { try midi.connect(to: uniqueId) }
       }
     }
 
     @Test(.requiresVirtualSources)
-    func connectionFilter() async {
+    func connectionFilter() async throws {
       await createSource1()
       await createSource2()
 
@@ -94,7 +94,7 @@ extension CoreMIDITests {
       let allowed = uniqueId + 1
       midi.connectionFilter = { $0 == allowed }
 
-      midi.start()
+      try midi.start()
 
       await waitUntil(timeout: .seconds(5)) { midi.activeConnections.contains(uniqueId + 1) }
       #expect(!midi.activeConnections.contains(uniqueId + 2))
@@ -228,9 +228,9 @@ extension CoreMIDITests {
     }
 
     @Test(.requiresVirtualSources)
-    func emptyClientName() async {
+    func emptyClientName() async throws {
       midi = .init(configuration: .init(clientName: "", uniqueId: 123, midiProto: .legacy))
-      midi.start()
+      try midi.start()
       await createSource1()
       await waitUntil(timeout: .seconds(5)) { midi.activeConnections.contains(source1.uniqueId) }
 

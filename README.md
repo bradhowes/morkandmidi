@@ -32,8 +32,11 @@ a unique ID that will be assigned to the endpoints:
 ```swift
 let midi = MIDI(configuration: .init(clientName: "Na-Nu Na-Nu", uniqueId: 12_345, midiProto: .v2_0))
 midi.onEvent = { event in /* called on CoreMIDI's receive thread */ }
-midi.start()
+try midi.start()
 ```
+
+`start()` throws a `MIDIError` if the instance is already running or if CoreMIDI cannot create the client or the input
+port.
 
 The configuration also sets the quarantine period for new connections, the SysEx limits, and the capacity of the
 optional real-time event queue.
@@ -116,6 +119,11 @@ To control which devices are connected to, set `MIDI.connectionFilter`:
 ```swift
 midi.connectionFilter = { uniqueId in allowedDevices.contains(uniqueId) }
 ```
+
+`MIDI.disconnect(from:)` drops a connection, and `MIDI.connect(to:unchecked:)` makes one, bypassing the filter when
+`unchecked` is true. `connect(to:unchecked:)` throws a `MIDIError` saying why a connection could not be made: the
+instance is not running, the source is unknown or ambiguous, it is already connected, it was rejected by the filter, or
+CoreMIDI failed.
 
 For SwiftUI, `MIDI.status` is an `@Observable` object with the current state: `isRunning`, the known `sources` (each
 with its name, whether it is connected, and the last channel and group seen from it), plus `activeConnections`,

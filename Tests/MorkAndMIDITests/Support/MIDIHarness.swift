@@ -33,7 +33,7 @@ final class MIDIHarness {
     // trigger connection updates within a test.
     _ = virtualSourcesAllowed
     createMIDIWithoutStarting()
-    midi.start()
+    #expect(throws: Never.self) { try midi.start() }
     await waitUntil(timeout: .seconds(30)) { midi.status.isRunning }
   }
 

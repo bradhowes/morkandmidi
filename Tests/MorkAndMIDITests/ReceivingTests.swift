@@ -79,6 +79,30 @@ extension CoreMIDITests {
       .noteOff1(1, 96, 0)
     ]
 
+    /// Send a MIDI 1.0 note-on with a velocity of 0, both as a legacy packet and as a MIDI 1.0 UMP message
+    func sendNoteOnWithZeroVelocity() {
+      let packetBuilder = MIDIPacketList.Builder(byteSize: MemoryLayout<MIDIPacketList>.size /
+                                                 MemoryLayout<UInt8>.stride)
+      packetBuilder.append(timestamp: mach_absolute_time(), data: [UInt8(0x91), UInt8(0x60), UInt8(0x00)])
+      _ = packetBuilder.withUnsafePointer { MIDIReceived(source1, $0) }
+
+      let eventBuilder = MIDIEventList.Builder(inProtocol: ._1_0,
+                                               wordSize: MemoryLayout<MIDIEventList>.size /
+                                               MemoryLayout<UInt32>.stride)
+      eventBuilder.append(timestamp: mach_absolute_time(), words: [UInt32(0x21_91_61_00)])
+      _ = eventBuilder.withUnsafePointer { MIDIReceivedEventList(source1, $0) }
+    }
+
+    @Test(arguments: [MIDIProto.legacy, .v1_0, .v2_0])
+    func `Note on with zero velocity arrives as note off`(midiProto: MIDIProto) async throws {
+      createMIDIWithoutStarting(midiProto: midiProto)
+      try midi.start()
+      await createSource1(midiProtocol: ._1_0)
+      sendNoteOnWithZeroVelocity()
+      await waitUntil(timeout: .seconds(5)) { recorder.events.count == 2 }
+      #expect(recorder.messages == [.noteOff1(1, 96, 0), .noteOff1(1, 97, 0)])
+    }
+
     @Test func `MIDI v2 receiving MIDI v2`() async {
       await createSource1(midiProtocol: ._2_0)
       await waitUntil(timeout: .seconds(5)) { midi.activeConnections.contains(source1.uniqueId) }
@@ -105,9 +129,9 @@ extension CoreMIDITests {
       #expect(recorder.messages == packetEvents)
     }
 
-    @Test func `MIDI v1 receiving MIDI v2`() async {
+    @Test func `MIDI v1 receiving MIDI v2`() async throws {
       createMIDIWithoutStarting(midiProto: .v1_0)
-      midi.start()
+      try midi.start()
       await createSource1(midiProtocol: ._2_0)
       await waitUntil(timeout: .seconds(5)) { midi.activeConnections.contains(source1.uniqueId) }
       sendMIDIEvents(source: source1, protocol: ._2_0)
@@ -115,9 +139,9 @@ extension CoreMIDITests {
       #expect(recorder.messages == allEventsAsMIDI1)
     }
 
-    @Test func `MIDI v1 receiving MIDI v1`() async {
+    @Test func `MIDI v1 receiving MIDI v1`() async throws {
       createMIDIWithoutStarting(midiProto: .v1_0)
-      midi.start()
+      try midi.start()
       await createSource1(midiProtocol: ._1_0)
       await waitUntil(timeout: .seconds(5)) { midi.activeConnections.contains(source1.uniqueId) }
       sendMIDIEvents(source: source1, protocol: ._1_0)
@@ -125,9 +149,9 @@ extension CoreMIDITests {
       #expect(recorder.messages == allEvents)
     }
 
-    @Test func `MIDI v1 receiving legacy MIDI v1`() async {
+    @Test func `MIDI v1 receiving legacy MIDI v1`() async throws {
       createMIDIWithoutStarting(midiProto: .v1_0)
-      midi.start()
+      try midi.start()
       await createSource1(midiProtocol: ._1_0)
       await waitUntil(timeout: .seconds(5)) { midi.activeConnections.contains(source1.uniqueId) }
       sendMIDIPackets(source: source1)
@@ -135,9 +159,9 @@ extension CoreMIDITests {
       #expect(recorder.messages == packetEvents)
     }
 
-    @Test func `Legacy MIDI v1 receiving MIDI v2`() async {
+    @Test func `Legacy MIDI v1 receiving MIDI v2`() async throws {
       createMIDIWithoutStarting(midiProto: .legacy)
-      midi.start()
+      try midi.start()
       await createSource1(midiProtocol: ._2_0)
       await waitUntil(timeout: .seconds(5)) { midi.activeConnections.contains(source1.uniqueId) }
       sendMIDIEvents(source: source1, protocol: ._2_0)
@@ -145,9 +169,9 @@ extension CoreMIDITests {
       #expect(recorder.messages == allEventsAsMIDI1)
     }
 
-    @Test func `Legacy MIDI v1 receiving MIDI v1`() async {
+    @Test func `Legacy MIDI v1 receiving MIDI v1`() async throws {
       createMIDIWithoutStarting(midiProto: .legacy)
-      midi.start()
+      try midi.start()
       await createSource1(midiProtocol: ._1_0)
       await waitUntil(timeout: .seconds(5)) { midi.activeConnections.contains(source1.uniqueId) }
       sendMIDIEvents(source: source1, protocol: ._1_0)
@@ -156,9 +180,9 @@ extension CoreMIDITests {
       #expect(recorder.messages == allEventsAsMIDI1)
     }
 
-    @Test func `Legacy MIDI v1 receiving legacy MIDI v1`() async {
+    @Test func `Legacy MIDI v1 receiving legacy MIDI v1`() async throws {
       createMIDIWithoutStarting(midiProto: .legacy)
-      midi.start()
+      try midi.start()
       await createSource1(midiProtocol: ._1_0)
       await waitUntil(timeout: .seconds(5)) { midi.activeConnections.contains(source1.uniqueId) }
       sendMIDIPackets(source: source1)

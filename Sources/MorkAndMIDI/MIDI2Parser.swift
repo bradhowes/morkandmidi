@@ -6,7 +6,7 @@ import os
 /**
  Parser of Universal MIDI Packet (v2 of MIDI spec)
  */
-public struct MIDI2Parser: Sendable {
+struct MIDI2Parser: Sendable {
   // From M2-104-UM Universal MIDI Packet (UMP) Format and MIDI 2.0 Protocol Appendix G
   enum UniversalMessageType: UInt8 {
     case utility = 0
