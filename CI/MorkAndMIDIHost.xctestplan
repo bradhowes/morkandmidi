@@ -1,0 +1,37 @@
+{
+  "configurations" : [
+    {
+      "id" : "A4199182-EE05-4911-9060-005B51276FF8",
+      "name" : "Configuration 1",
+      "options" : {
+
+      }
+    }
+  ],
+  "defaultOptions" : {
+    "performanceAntipatternCheckerEnabled" : true,
+    "targetForVariableExpansion" : {
+      "containerPath" : "container:MorkAndMIDIHost.xcodeproj",
+      "identifier" : "BD51054A30E2FDD90096C880",
+      "name" : "MorkAndMIDIHost"
+    }
+  },
+  "testTargets" : [
+    {
+      "parallelizable" : true,
+      "target" : {
+        "containerPath" : "container:MorkAndMIDIHost.xcodeproj",
+        "identifier" : "BD5105A230E3021A0096C880",
+        "name" : "MorkAndMIDIHostTests"
+      }
+    },
+    {
+      "target" : {
+        "containerPath" : "container:..",
+        "identifier" : "MorkAndMIDITests",
+        "name" : "MorkAndMIDITests"
+      }
+    }
+  ],
+  "version" : 1
+}

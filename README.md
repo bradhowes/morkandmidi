@@ -6,28 +6,27 @@
 
 # MorkAndMIDI
 
-A really thin Swift layer on top of [Core MIDI](https://developer.apple.com/documentation/coremidi)
-that opens a virtual MIDI destination and port and connects to any MIDI endpoints that appear on the network,
-no questions asked.
+A really thin Swift layer on top of [Core MIDI](https://developer.apple.com/documentation/coremidi) that opens a virtual MIDI
+destination and port and connects to any MIDI endpoints that appear on the network, no questions asked.
 
 Supports both MIDI v1 and MIDI v2 messaging with independent parsers.
 
 # Features
 
-This package basically sets up MIDI and connects to all available inputs it finds. Connection state can be observed
-through `MIDI.status` and `MIDI.connectionEvents()`, and actual MIDI commands arrive as `MIDIEvent` values (see below).
-Everything else should be handled automatically by the package.
+This package basically sets up MIDI and connects to all available inputs it finds. Connection state can be observed through
+`MIDI.status` and `MIDI.connectionEvents()`, and actual MIDI commands arrive as `MIDIEvent` values (see below). Everything
+else should be handled automatically by the package.
 
 # Limitations
 
-Currently, the library only creates one input port for receiving MIDI traffic, and this is done automatically at `midi.start()`.
-If you want more than one -- or you want finer control over port creation -- consider using another library such as 
-[MIDIKit](https://github.com/orchetect/MIDIKit)
+Currently, the library only creates one input port for receiving MIDI traffic, and this is done automatically at
+`midi.start()`. If you want more than one -- or you want finer control over port creation -- consider using another library
+such as [MIDIKit](https://github.com/orchetect/MIDIKit)
 
 # To Use
 
-Create a new MIDI instance from a `MIDI.Configuration` holding a name to use for the endpoints that it will create, and
-a unique ID that will be assigned to the endpoints:
+Create a new [MIDI][midi] instance from a [Configuration][cfg] instance holding a name to use for the endpoints that it will
+create, and a unique ID that will be assigned to the endpoints:
 
 ```swift
 let midi = MIDI(configuration: .init(clientName: "Na-Nu Na-Nu", uniqueId: 12_345, midiProto: .v2_0))
@@ -35,11 +34,10 @@ midi.onEvent = { event in /* called on CoreMIDI's receive thread */ }
 try midi.start()
 ```
 
-`start()` throws a `MIDIError` if the instance is already running or if CoreMIDI cannot create the client or the input
-port.
+`start()` throws a `MIDIError` if the instance is already running or if CoreMIDI cannot create the client or the input port.
 
-The configuration also sets the quarantine period for new connections, the SysEx limits, and the capacity of the
-optional real-time event queue.
+The configuration also sets the quarantine period for new connections, the SysEx limits, and the capacity of the optional
+real-time event queue.
 
 Ideally, this `uniqueId` value will actually be unique to your MIDI network. However, there is no way to
 guarantee that so instead one should check `MIDI.ourUniqueId` after `start()` returns.
@@ -51,9 +49,9 @@ conflict, it will be a value provided by the system.
 The package supports the following CoreMIDI MIDIProtocolID values along with a legacy mode. These are encoded in 
 the MIDIProto enum of MorkAndMIDI.
 
-* MIDIProto.legacy -- use the older MIDIPacket format (MIDI v1 message format)
-* MIDIProto.v1_0 -- use the newer MIDIEventPacket format with MIDI v1 messages (CoreMIDI MIDIProtocolID._1_0)
-* MIDIProto.v2_0 -- use the newer MIDIEventPacket format with MIDI v2 messages (CoreMIDI MIDIProtocolID._2_0)
+* `MIDIProto.legacy` -- use the older MIDIPacket format (MIDI v1 message format)
+* `MIDIProto.v1_0` -- use the newer MIDIEventPacket format with MIDI v1 messages (CoreMIDI MIDIProtocolID._1_0)
+* `MIDIProto.v2_0` -- use the newer MIDIEventPacket format with MIDI v2 messages (CoreMIDI MIDIProtocolID._2_0)
 
 The _legacy_ mode is probably the safest for now as it has had the most testing in my SoundFonts app.
 
@@ -261,3 +259,5 @@ Remove `midi.monitor` and the `Monitor` or `MonitorWithDefaults` conformance. Us
 [spip]: https://img.shields.io/endpoint?url=https%3A%2F%2Fswiftpackageindex.com%2Fapi%2Fpackages%2Fbradhowes%2Fmorkandmidi%2Fbadge%3Ftype%3Dplatforms
 [mit]: https://img.shields.io/badge/License-MIT-A31F34.svg
 [license]: https://opensource.org/licenses/MIT
+[cfg]: Sources/MorkAndMIDI/Configuration.swift
+[midi]: Sources/MorkAndMIDI/MIDI.swift
